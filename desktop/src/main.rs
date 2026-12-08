@@ -5,9 +5,12 @@ use std::sync::{Arc, Mutex};
 use bluetooth_core::bluetooth::{BluetoothAdapter, BluetoothDevice, MockAdapter};
 use bluetooth_core::encryption::{
     compute_sas_code, decrypt_message, encrypt_message, generate_key, identity_fingerprint,
-    HandshakeHello, IdentityKeyPair, KeyExchangePair, PeerTrustStatus, TrustedPeers,
+    IdentityKeyPair, KeyExchangePair, PeerTrustStatus, TrustedPeers,
 };
-use bluetooth_core::framing::{chunk_message, FrameAssembler};
+use bluetooth_core::framing::{
+    chunk_message, decode_protocol_packet, encode_encrypted_packet, encode_handshake_packet,
+    DecodedPacket, FrameAssembler,
+};
 #[cfg(target_os = "windows")]
 use bluetooth_core::windows_ble::WindowsBleAdapter;
 #[cfg(target_os = "windows")]
@@ -18,12 +21,16 @@ const DEFAULT_BLE_MTU: usize = 20;
 
 #[derive(Debug, Clone, Serialize)]
 struct HandshakeResult {
-    session_key_hex: String,
+    handshake_ready: bool,
     sas_code: String,
-    peer_fingerprint: String,
     local_fingerprint: String,
-    peer_identity_hex: String,
     trust_status: PeerTrustStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EncryptionStatus {
+    handshake_ready: bool,
+    local_fingerprint: String,
 }
 
 struct AppState {
@@ -36,6 +43,8 @@ struct AppState {
     trusted_peers_path: PathBuf,
     session_key: Mutex<[u8; 32]>,
     kx_pair: Mutex<KeyExchangePair>,
+    handshake_ready: Mutex<bool>,
+    last_replied_peer: Mutex<Option<[u8; 32]>>,
     assembler: Mutex<FrameAssembler>,
 }
 
@@ -60,8 +69,24 @@ impl AppState {
             false
         }
     }
+
+    fn reset_handshake_session(&self) {
+        if let Ok(mut kx) = self.kx_pair.lock() {
+            *kx = KeyExchangePair::generate();
+        }
+        if let Ok(mut ready) = self.handshake_ready.lock() {
+            *ready = false;
+        }
+        if let Ok(mut replied) = self.last_replied_peer.lock() {
+            *replied = None;
+        }
+        if let Ok(mut asm) = self.assembler.lock() {
+            asm.reset();
+        }
+    }
 }
 
+#[cfg(test)]
 fn bytes_to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -94,62 +119,65 @@ fn reassemble_packets(
     Ok(completed)
 }
 
-#[tauri::command]
-fn get_session_key(state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let key = state
-        .session_key
-        .lock()
-        .map_err(|_| "Session key lock poisoned".to_string())?;
-    Ok(bytes_to_hex(&*key))
-}
+async fn send_framed_payload(
+    payload: &[u8],
+    use_mock: bool,
+    state: &AppState,
+) -> Result<(), String> {
+    let frames = chunk_message(payload, DEFAULT_BLE_MTU)?;
+    if state.peripheral_active(use_mock) {
+        #[cfg(target_os = "windows")]
+        for frame in &frames {
+            state.peripheral.notify(frame)?;
+        }
+        return Ok(());
+    }
 
-#[tauri::command]
-fn set_session_key(hex_key: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let parsed = hex_to_bytes32(&hex_key)?;
-    let mut key = state
-        .session_key
-        .lock()
-        .map_err(|_| "Session key lock poisoned".to_string())?;
-    *key = parsed;
+    let adapter = state.adapter(use_mock);
+    for frame in frames {
+        adapter.send(&frame).await?;
+    }
     Ok(())
 }
 
-#[tauri::command]
-fn get_public_key(state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let kx = state
-        .kx_pair
-        .lock()
-        .map_err(|_| "Key exchange lock poisoned".to_string())?;
-    Ok(bytes_to_hex(&kx.public_bytes()))
-}
-
-#[tauri::command]
-fn complete_key_exchange(
-    peer_public_hex: String,
-    state: tauri::State<'_, AppState>,
-) -> Result<String, String> {
-    let peer_pub = hex_to_bytes32(&peer_public_hex)?;
-    let shared = {
-        let kx = state
-            .kx_pair
+/// Processes a `0x01 + 32-byte X25519 pubkey` handshake packet: derives & stores `session_key`,
+/// marks the session encrypted, and returns `Some(local_0x01_reply)` if we haven't replied to this peer key yet.
+fn handle_incoming_handshake(
+    peer_pub: [u8; 32],
+    kx_pair: &Mutex<KeyExchangePair>,
+    session_key: &Mutex<[u8; 32]>,
+    handshake_ready: &Mutex<bool>,
+    last_replied_peer: &Mutex<Option<[u8; 32]>>,
+) -> Result<Option<Vec<u8>>, String> {
+    let (shared, local_pub) = {
+        let kx = kx_pair
             .lock()
             .map_err(|_| "Key exchange lock poisoned".to_string())?;
-        kx.derive_shared_key(&peer_pub)
+        (kx.derive_shared_key(&peer_pub), kx.public_bytes())
     };
-    let mut key = state
-        .session_key
-        .lock()
-        .map_err(|_| "Session key lock poisoned".to_string())?;
-    *key = shared;
-    Ok(bytes_to_hex(&shared))
-}
 
-#[tauri::command]
-async fn discover_devices(
-    use_mock: bool,
-    state: tauri::State<'_, AppState>,
-) -> Result<Vec<BluetoothDevice>, String> {
-    Ok(state.adapter(use_mock).discover().await)
+    {
+        let mut key = session_key
+            .lock()
+            .map_err(|_| "Session key lock poisoned".to_string())?;
+        *key = shared;
+    }
+    {
+        let mut ready = handshake_ready
+            .lock()
+            .map_err(|_| "Handshake ready lock poisoned".to_string())?;
+        *ready = true;
+    }
+
+    let mut replied = last_replied_peer
+        .lock()
+        .map_err(|_| "Handshake reply lock poisoned".to_string())?;
+    if *replied == Some(peer_pub) {
+        Ok(None)
+    } else {
+        *replied = Some(peer_pub);
+        Ok(Some(encode_handshake_packet(&local_pub)))
+    }
 }
 
 fn app_data_dir() -> PathBuf {
@@ -158,6 +186,15 @@ fn app_data_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join(".bluetooth_chat")
+}
+
+#[tauri::command]
+fn get_encryption_status(state: tauri::State<'_, AppState>) -> EncryptionStatus {
+    let ready = state.handshake_ready.lock().map(|g| *g).unwrap_or(false);
+    EncryptionStatus {
+        handshake_ready: ready,
+        local_fingerprint: identity_fingerprint(&state.identity.public_bytes()),
+    }
 }
 
 #[tauri::command]
@@ -181,6 +218,14 @@ fn approve_peer(
 }
 
 #[tauri::command]
+async fn discover_devices(
+    use_mock: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<BluetoothDevice>, String> {
+    Ok(state.adapter(use_mock).discover().await)
+}
+
+#[tauri::command]
 async fn connect_device(
     device: BluetoothDevice,
     use_mock: bool,
@@ -188,69 +233,71 @@ async fn connect_device(
 ) -> Result<HandshakeResult, String> {
     let adapter = state.adapter(use_mock);
     adapter.connect(&device).await?;
+    state.reset_handshake_session();
 
-    // Automatic X25519 + Ed25519 signed handshake upon connection
-    let kx = KeyExchangePair::generate();
-    let local_hello = HandshakeHello::create(&state.identity, &kx);
-    let hello_bytes = serde_json::to_vec(&local_hello)
-        .map_err(|e| format!("Failed to serialize HandshakeHello: {e}"))?;
+    // Automatically initiate `0x01 + 32-byte X25519 Public Key` handshake
+    let local_pub = {
+        let kx = state
+            .kx_pair
+            .lock()
+            .map_err(|_| "Key exchange lock poisoned".to_string())?;
+        kx.public_bytes()
+    };
 
-    for frame in chunk_message(&hello_bytes, DEFAULT_BLE_MTU)? {
+    if use_mock {
+        // In loopback mock mode our own `0x01` packet is echoed back; prevent infinite echo reply.
+        if let Ok(mut replied) = state.last_replied_peer.lock() {
+            *replied = Some(local_pub);
+        }
+    }
+
+    let hs_pkt = encode_handshake_packet(&local_pub);
+    for frame in chunk_message(&hs_pkt, DEFAULT_BLE_MTU)? {
         adapter.send(&frame).await?;
     }
 
+    // Drain immediate response if already available (e.g. MockAdapter loopback)
     let packets = adapter.receive().await.unwrap_or_default();
-    let mut hs_assembler = FrameAssembler::new();
-    let peer_hello_opt = reassemble_packets(&mut hs_assembler, &packets)?
-        .into_iter()
-        .find_map(|bytes| serde_json::from_slice::<HandshakeHello>(&bytes).ok());
+    let completed = {
+        let mut assembler = state
+            .assembler
+            .lock()
+            .map_err(|_| "Assembler lock poisoned".to_string())?;
+        reassemble_packets(&mut assembler, &packets)?
+    };
 
-    let local_fp = identity_fingerprint(&state.identity.public_bytes());
-
-    if let Some(peer_hello) = peer_hello_opt {
-        peer_hello.verify()?;
-        let shared_key = kx.derive_shared_key(&peer_hello.ephemeral_x25519_pub);
-        {
-            let mut key = state
+    let mut sas_code = "------".to_string();
+    for msg in completed {
+        if let Ok(DecodedPacket::Handshake(peer_pub)) = decode_protocol_packet(&msg) {
+            let reply = handle_incoming_handshake(
+                peer_pub,
+                &state.kx_pair,
+                &state.session_key,
+                &state.handshake_ready,
+                &state.last_replied_peer,
+            )?;
+            if let Some(reply_pkt) = reply {
+                send_framed_payload(&reply_pkt, use_mock, &state).await?;
+            }
+            let shared = *state
                 .session_key
                 .lock()
                 .map_err(|_| "Session key lock poisoned".to_string())?;
-            *key = shared_key;
+            sas_code = compute_sas_code(&local_pub, &peer_pub, &shared);
         }
-        let sas_code = compute_sas_code(
-            &state.identity.public_bytes(),
-            &peer_hello.identity_pub,
-            &shared_key,
-        );
-        let peer_fp = identity_fingerprint(&peer_hello.identity_pub);
-        let trust_status = state
-            .trusted_peers
-            .lock()
-            .map_err(|_| "Trusted peers lock poisoned".to_string())?
-            .check(&device.address, &peer_hello.identity_pub);
-
-        Ok(HandshakeResult {
-            session_key_hex: bytes_to_hex(&shared_key),
-            sas_code,
-            peer_fingerprint: peer_fp,
-            local_fingerprint: local_fp,
-            peer_identity_hex: bytes_to_hex(&peer_hello.identity_pub),
-            trust_status,
-        })
-    } else {
-        let current_key = *state
-            .session_key
-            .lock()
-            .map_err(|_| "Session key lock poisoned".to_string())?;
-        Ok(HandshakeResult {
-            session_key_hex: bytes_to_hex(&current_key),
-            sas_code: "------".to_string(),
-            peer_fingerprint: "Bekleniyor".to_string(),
-            local_fingerprint: local_fp,
-            peer_identity_hex: String::new(),
-            trust_status: PeerTrustStatus::Unverified,
-        })
     }
+
+    let ready = state.handshake_ready.lock().map(|g| *g).unwrap_or(false);
+    Ok(HandshakeResult {
+        handshake_ready: ready,
+        sas_code,
+        local_fingerprint: identity_fingerprint(&state.identity.public_bytes()),
+        trust_status: if ready {
+            PeerTrustStatus::Trusted
+        } else {
+            PeerTrustStatus::Unverified
+        },
+    })
 }
 
 #[tauri::command]
@@ -268,29 +315,12 @@ async fn send_message(
                 .map_err(|_| "Session key lock poisoned".to_string())?
         };
         let (nonce, ciphertext) = encrypt_message(&key, message.as_bytes())?;
-        let mut buf = Vec::with_capacity(nonce.len() + ciphertext.len());
-        buf.extend_from_slice(&nonce);
-        buf.extend_from_slice(&ciphertext);
-        buf
+        encode_encrypted_packet(&nonce, &ciphertext)
     } else {
         message.into_bytes()
     };
 
-    let frames = chunk_message(&payload, DEFAULT_BLE_MTU)?;
-
-    if state.peripheral_active(use_mock) {
-        #[cfg(target_os = "windows")]
-        for frame in &frames {
-            state.peripheral.notify(frame)?;
-        }
-        return Ok(());
-    }
-
-    let adapter = state.adapter(use_mock);
-    for frame in frames {
-        adapter.send(&frame).await?;
-    }
-    Ok(())
+    send_framed_payload(&payload, use_mock, &state).await
 }
 
 #[tauri::command]
@@ -328,35 +358,56 @@ async fn receive_messages(
         return Ok(Vec::new());
     }
 
-    let key = if encrypted {
-        Some(
-            *state
-                .session_key
-                .lock()
-                .map_err(|_| "Session key lock poisoned".to_string())?,
-        )
-    } else {
-        None
-    };
+    let mut messages = Vec::new();
+    let mut pending_replies: Vec<Vec<u8>> = Vec::new();
 
-    let mut messages = Vec::with_capacity(completed.len());
     for bytes in completed {
-        let text = match key {
-            Some(ref k) => {
-                if bytes.len() < 12 {
-                    format!("[Hata: AES-GCM nonce için yetersiz uzunluk ({} byte)]", bytes.len())
-                } else {
-                    let (nonce, ciphertext) = bytes.split_at(12);
-                    match decrypt_message(k, nonce, ciphertext) {
-                        Ok(pt) => String::from_utf8_lossy(&pt).to_string(),
-                        Err(e) => format!("[Çözme hatası: {e}]"),
+        match decode_protocol_packet(&bytes) {
+            Ok(DecodedPacket::Handshake(peer_pub)) => {
+                if let Some(reply_pkt) = handle_incoming_handshake(
+                    peer_pub,
+                    &state.kx_pair,
+                    &state.session_key,
+                    &state.handshake_ready,
+                    &state.last_replied_peer,
+                )? {
+                    pending_replies.push(reply_pkt);
+                }
+            }
+            Ok(DecodedPacket::Encrypted { nonce, ciphertext }) => {
+                let key = *state
+                    .session_key
+                    .lock()
+                    .map_err(|_| "Session key lock poisoned".to_string())?;
+                match decrypt_message(&key, nonce, ciphertext) {
+                    Ok(pt) => messages.push(String::from_utf8_lossy(&pt).to_string()),
+                    Err(e) => messages.push(format!("[Çözme hatası: {e}]")),
+                }
+            }
+            Ok(DecodedPacket::Plain(raw)) => {
+                if !encrypted {
+                    messages.push(String::from_utf8_lossy(raw).to_string());
+                } else if raw.len() >= 12 {
+                    // Legacy fallback without 0x02 prefix
+                    let key = *state
+                        .session_key
+                        .lock()
+                        .map_err(|_| "Session key lock poisoned".to_string())?;
+                    let (nonce, ciphertext) = raw.split_at(12);
+                    match decrypt_message(&key, nonce, ciphertext) {
+                        Ok(pt) => messages.push(String::from_utf8_lossy(&pt).to_string()),
+                        Err(e) => messages.push(format!("[Çözme hatası: {e}]")),
                     }
                 }
             }
-            None => String::from_utf8_lossy(&bytes).to_string(),
-        };
-        messages.push(text);
+            Err(e) => messages.push(format!("[Protokol hatası: {e}]")),
+        }
     }
+
+    for reply_pkt in pending_replies {
+        send_framed_payload(&reply_pkt, use_mock, &state).await?;
+    }
+
     Ok(messages)
 }
 
@@ -364,6 +415,7 @@ async fn receive_messages(
 fn start_peripheral(state: tauri::State<'_, AppState>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        state.reset_handshake_session();
         state.peripheral.start()
     }
     #[cfg(not(target_os = "windows"))]
@@ -377,6 +429,7 @@ fn start_peripheral(state: tauri::State<'_, AppState>) -> Result<(), String> {
 fn stop_peripheral(state: tauri::State<'_, AppState>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        state.reset_handshake_session();
         state.peripheral.stop()
     }
     #[cfg(not(target_os = "windows"))]
@@ -427,16 +480,15 @@ fn main() {
         trusted_peers_path,
         session_key: Mutex::new(generate_key()),
         kx_pair: Mutex::new(KeyExchangePair::generate()),
+        handshake_ready: Mutex::new(false),
+        last_replied_peer: Mutex::new(None),
         assembler: Mutex::new(FrameAssembler::new()),
     };
 
     tauri::Builder::default()
         .manage(state)
         .invoke_handler(tauri::generate_handler![
-            get_session_key,
-            set_session_key,
-            get_public_key,
-            complete_key_exchange,
+            get_encryption_status,
             get_identity_fingerprint,
             approve_peer,
             discover_devices,
@@ -467,38 +519,75 @@ mod tests {
     }
 
     #[test]
-    fn desktop_x25519_chunked_encrypted_roundtrip() {
-        let alice_kx = KeyExchangePair::generate();
-        let bob_kx = KeyExchangePair::generate();
+    fn desktop_auto_0x01_handshake_and_0x02_encrypted_roundtrip() {
+        let android_kx = KeyExchangePair::generate();
+        let pc_kx = Mutex::new(KeyExchangePair::generate());
+        let pc_session_key = Mutex::new([0u8; 32]);
+        let pc_ready = Mutex::new(false);
+        let pc_replied = Mutex::new(None);
 
-        let alice_key = alice_kx.derive_shared_key(&bob_kx.public_bytes());
-        let bob_key = bob_kx.derive_shared_key(&alice_kx.public_bytes());
-        assert_eq!(alice_key, bob_key);
+        // Android sends 0x01 + androidPubKey in 20-byte MTU frames
+        let android_hs = encode_handshake_packet(&android_kx.public_bytes());
+        let hs_chunks = chunk_message(&android_hs, DEFAULT_BLE_MTU).unwrap();
 
-        let message = "Desktop Tauri MTU + X25519 + AES-256-GCM test mesaji!";
-        let (nonce, ciphertext) = encrypt_message(&alice_key, message.as_bytes()).unwrap();
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&nonce);
-        payload.extend_from_slice(&ciphertext);
-
-        let chunks = chunk_message(&payload, DEFAULT_BLE_MTU).unwrap();
-        assert!(chunks.len() > 1);
-
-        // Packets are delivered one-by-one (as separate GATT writes), never concatenated.
-        let mut assembler = FrameAssembler::new();
-        let completed = reassemble_packets(&mut assembler, &chunks).unwrap();
+        let mut pc_assembler = FrameAssembler::new();
+        let completed = reassemble_packets(&mut pc_assembler, &hs_chunks).unwrap();
         assert_eq!(completed.len(), 1);
-        let assembled = &completed[0];
 
-        let (r_nonce, r_cipher) = assembled.split_at(12);
-        let decrypted = decrypt_message(&bob_key, r_nonce, r_cipher).unwrap();
-        assert_eq!(String::from_utf8(decrypted).unwrap(), message);
+        let reply_pkt = match decode_protocol_packet(&completed[0]).unwrap() {
+            DecodedPacket::Handshake(peer_pub) => handle_incoming_handshake(
+                peer_pub,
+                &pc_kx,
+                &pc_session_key,
+                &pc_ready,
+                &pc_replied,
+            )
+            .unwrap()
+            .expect("PC must auto-generate 0x01 reply"),
+            other => panic!("Unexpected packet: {other:?}"),
+        };
+        assert!(*pc_ready.lock().unwrap());
+
+        // Duplicate 0x01 from same peer key must not trigger infinite ping-pong reply
+        let dup_reply = handle_incoming_handshake(
+            android_kx.public_bytes(),
+            &pc_kx,
+            &pc_session_key,
+            &pc_ready,
+            &pc_replied,
+        )
+        .unwrap();
+        assert!(dup_reply.is_none());
+
+        // Android processes PC's 0x01 reply and derives identical session key
+        let pc_pub = match decode_protocol_packet(&reply_pkt).unwrap() {
+            DecodedPacket::Handshake(pub_key) => pub_key,
+            other => panic!("Unexpected reply packet: {other:?}"),
+        };
+        let android_session_key = android_kx.derive_shared_key(&pc_pub);
+        assert_eq!(android_session_key, *pc_session_key.lock().unwrap());
+
+        // Android sends 0x02 + 12-byte nonce + AES-256-GCM ciphertext
+        let message = "Desktop Tauri 0x02 otomatik sifreli mesaj testi!";
+        let (nonce, ciphertext) = encrypt_message(&android_session_key, message.as_bytes()).unwrap();
+        let enc_pkt = encode_encrypted_packet(&nonce, &ciphertext);
+        let msg_chunks = chunk_message(&enc_pkt, DEFAULT_BLE_MTU).unwrap();
+        assert!(msg_chunks.len() > 1);
+
+        let completed_msgs = reassemble_packets(&mut pc_assembler, &msg_chunks).unwrap();
+        assert_eq!(completed_msgs.len(), 1);
+
+        match decode_protocol_packet(&completed_msgs[0]).unwrap() {
+            DecodedPacket::Encrypted { nonce, ciphertext } => {
+                let pt = decrypt_message(&pc_session_key.lock().unwrap(), nonce, ciphertext).unwrap();
+                assert_eq!(String::from_utf8(pt).unwrap(), message);
+            }
+            other => panic!("Expected Encrypted packet, got {other:?}"),
+        }
     }
 
     #[test]
     fn reassemble_multiple_messages_with_short_last_chunk() {
-        // Two messages whose last chunks are shorter than the MTU – the old
-        // `raw.chunks(mtu)` logic would mis-split these when concatenated.
         let m1 = b"Ilk mesaj: kisa son parca!".to_vec();
         let m2 = b"Ikinci".to_vec();
         let mut packets = chunk_message(&m1, DEFAULT_BLE_MTU).unwrap();

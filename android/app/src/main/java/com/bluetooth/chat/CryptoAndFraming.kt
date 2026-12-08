@@ -1,7 +1,11 @@
 package com.bluetooth.chat
 
+import org.bouncycastle.crypto.agreement.X25519Agreement
+import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
+import org.bouncycastle.crypto.params.X25519PublicKeyParameters
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -9,15 +13,44 @@ import javax.crypto.spec.SecretKeySpec
 
 object CryptoAndFraming {
     const val FRAME_HEADER_SIZE = 5
+    const val PACKET_TYPE_HANDSHAKE: Byte = 0x01
+    const val PACKET_TYPE_ENCRYPTED_MSG: Byte = 0x02
     private const val FLAG_LAST_CHUNK: Byte = 0x01
+    private val X25519_KDF_DOMAIN = "bluetooth_chat_x25519_v1".toByteArray(Charsets.UTF_8)
     private val rng = SecureRandom()
 
-    fun hexToBytes32(hex: String): ByteArray {
-        val clean = hex.trim()
-        require(clean.length == 64) { "Anahtar 64 hex karakter (32 byte) olmalıdır." }
-        return ByteArray(32) { i ->
-            clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+    /**
+     * Ephemeral X25519 key pair compatible byte-for-byte with Rust `x25519-dalek`
+     * and `SHA-256("bluetooth_chat_x25519_v1" || shared_secret)` key derivation.
+     */
+    class X25519KeyPair {
+        private val privateKey = X25519PrivateKeyParameters(rng)
+        val publicBytes: ByteArray = privateKey.generatePublicKey().encoded
+
+        fun deriveSharedAesKey(peerPublicBytes: ByteArray): ByteArray {
+            require(peerPublicBytes.size == 32) { "X25519 açık anahtarı 32 byte olmalıdır." }
+            val peerPub = X25519PublicKeyParameters(peerPublicBytes, 0)
+            val agreement = X25519Agreement()
+            agreement.init(privateKey)
+            val sharedSecret = ByteArray(32)
+            agreement.calculateAgreement(peerPub, sharedSecret, 0)
+
+            val sha256 = MessageDigest.getInstance("SHA-256")
+            sha256.update(X25519_KDF_DOMAIN)
+            sha256.update(sharedSecret)
+            return sha256.digest()
         }
+    }
+
+    /** `0x01 || 32-byte X25519 Public Key` (33 bytes). */
+    fun encodeHandshakePacket(publicKey: ByteArray): ByteArray {
+        require(publicKey.size == 32) { "X25519 açık anahtarı 32 byte olmalıdır." }
+        return byteArrayOf(PACKET_TYPE_HANDSHAKE) + publicKey
+    }
+
+    /** `0x02 || 12-byte Nonce || AES-256-GCM Ciphertext+Tag`. */
+    fun encodeEncryptedPacket(key: ByteArray, plaintext: ByteArray): ByteArray {
+        return byteArrayOf(PACKET_TYPE_ENCRYPTED_MSG) + encryptAesGcm(key, plaintext)
     }
 
     fun encryptAesGcm(key: ByteArray, plaintext: ByteArray): ByteArray {

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use windows::core::GUID;
-use windows::Devices::Bluetooth::BluetoothError;
+use windows::Devices::Bluetooth::{BluetoothAdapter as WinBluetoothAdapter, BluetoothError};
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristicProperties, GattLocalCharacteristic, GattLocalCharacteristicParameters,
     GattProtectionLevel, GattServiceProvider, GattServiceProviderAdvertisingParameters,
@@ -48,6 +48,22 @@ impl WindowsBlePeripheral {
             if guard.advertising {
                 return Ok(());
             }
+        }
+
+        let adapter = WinBluetoothAdapter::GetDefaultAsync()
+            .map_err(|e| format!("BluetoothAdapter::GetDefaultAsync failed: {e}"))?
+            .get()
+            .map_err(|e| format!("Bluetooth adaptörü alınamadı: {e}"))?;
+
+        let peripheral_supported = adapter
+            .IsPeripheralRoleSupported()
+            .map_err(|e| format!("IsPeripheralRoleSupported kontrolü başarısız: {e}"))?;
+
+        if !peripheral_supported {
+            return Err(
+                "Bu Bluetooth adaptörü BLE Peripheral (GATT Server) modunu desteklemiyor."
+                    .to_string(),
+            );
         }
 
         let service_result = GattServiceProvider::CreateAsync(CHAT_SERVICE_UUID)

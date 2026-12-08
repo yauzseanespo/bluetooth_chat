@@ -7,17 +7,15 @@ use aes_gcm::{
     Aes256Gcm, Key, Nonce,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 const HANDSHAKE_DOMAIN: &[u8] = b"btchat-hs-v1";
-const HKDF_SALT: &[u8] = b"bluetooth_chat_hkdf_salt_v1";
-const HKDF_INFO: &[u8] = b"aes-256-gcm-session-key";
+const X25519_KDF_DOMAIN: &[u8] = b"bluetooth_chat_x25519_v1";
 const SAS_DOMAIN: &[u8] = b"btchat-sas-v1";
 
-/// X25519 key-exchange pair for deriving a shared 256-bit AES-GCM session key via HKDF-SHA256.
+/// X25519 key-exchange pair for deriving a shared 256-bit AES-GCM session key.
 pub struct KeyExchangePair {
     secret: StaticSecret,
     public: PublicKey,
@@ -36,15 +34,14 @@ impl KeyExchangePair {
         *self.public.as_bytes()
     }
 
-    /// Derive a 32-byte AES-256-GCM session key from the peer's 32-byte X25519 public key using HKDF-SHA256.
+    /// Derive a 32-byte AES-256-GCM session key via `SHA-256("bluetooth_chat_x25519_v1" || shared_secret)`.
     pub fn derive_shared_key(&self, peer_public_bytes: &[u8; 32]) -> [u8; 32] {
         let peer_public = PublicKey::from(*peer_public_bytes);
         let shared = self.secret.diffie_hellman(&peer_public);
-        let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT), shared.as_bytes());
-        let mut okm = [0u8; 32];
-        hk.expand(HKDF_INFO, &mut okm)
-            .expect("32-byte HKDF-SHA256 output length is always valid");
-        okm
+        let mut hasher = Sha256::new();
+        hasher.update(X25519_KDF_DOMAIN);
+        hasher.update(shared.as_bytes());
+        hasher.finalize().into()
     }
 }
 

@@ -189,9 +189,76 @@ mod tests {
         let impostor_id = IdentityKeyPair::generate();
         assert_eq!(trust.check(bob_addr, &impostor_id.public_bytes()), PeerTrustStatus::KeyMismatch);
 
-        // AES-256-GCM encryption with HKDF-derived key
+        // AES-256-GCM encryption with derived key
         let (nonce, ct) = encrypt_message(&alice_key, b"Authenticated BLE chat").unwrap();
         let pt = decrypt_message(&bob_key, &nonce, &ct).unwrap();
         assert_eq!(pt, b"Authenticated BLE chat");
+    }
+
+    #[test]
+    fn auto_x25519_0x01_handshake_and_0x02_encrypted_roundtrip() {
+        use super::super::encryption::{decrypt_message, encrypt_message, KeyExchangePair};
+        use super::super::framing::{
+            chunk_message, decode_protocol_packet, encode_encrypted_packet,
+            encode_handshake_packet, DecodedPacket, FrameAssembler,
+        };
+
+        let android_kx = KeyExchangePair::generate();
+        let pc_kx = KeyExchangePair::generate();
+
+        // 1. Android sends 0x01 + 32-byte X25519 public key over 20-byte BLE MTU chunks
+        let android_hs = encode_handshake_packet(&android_kx.public_bytes());
+        assert_eq!(android_hs.len(), 33);
+        let hs_chunks = chunk_message(&android_hs, 20).unwrap();
+
+        let mut pc_assembler = FrameAssembler::new();
+        let mut pc_received_hs = None;
+        for c in &hs_chunks {
+            if let Some(full) = pc_assembler.push_chunk(c).unwrap() {
+                pc_received_hs = Some(full);
+            }
+        }
+        let pc_hs_bytes = pc_received_hs.expect("reassembled 0x01 handshake");
+        let peer_pub = match decode_protocol_packet(&pc_hs_bytes).unwrap() {
+            DecodedPacket::Handshake(pub_key) => pub_key,
+            other => panic!("Expected Handshake packet, got {other:?}"),
+        };
+        let pc_session_key = pc_kx.derive_shared_key(&peer_pub);
+
+        // 2. PC replies with 0x01 + 32-byte local public key
+        let pc_hs = encode_handshake_packet(&pc_kx.public_bytes());
+        let mut android_assembler = FrameAssembler::new();
+        let mut android_received_hs = None;
+        for c in chunk_message(&pc_hs, 20).unwrap() {
+            if let Some(full) = android_assembler.push_chunk(&c).unwrap() {
+                android_received_hs = Some(full);
+            }
+        }
+        let pc_pub = match decode_protocol_packet(&android_received_hs.unwrap()).unwrap() {
+            DecodedPacket::Handshake(pub_key) => pub_key,
+            other => panic!("Expected Handshake packet, got {other:?}"),
+        };
+        let android_session_key = android_kx.derive_shared_key(&pc_pub);
+        assert_eq!(pc_session_key, android_session_key);
+
+        // 3. Android sends 0x02 + 12-byte nonce + AES-256-GCM ciphertext
+        let msg = b"Merhaba PC! Otomatik X25519 el sikismasi calisiyor.";
+        let (nonce, ciphertext) = encrypt_message(&android_session_key, msg).unwrap();
+        let enc_pkt = encode_encrypted_packet(&nonce, &ciphertext);
+        assert_eq!(enc_pkt[0], 0x02);
+
+        let mut pc_received_msg = None;
+        for c in chunk_message(&enc_pkt, 20).unwrap() {
+            if let Some(full) = pc_assembler.push_chunk(&c).unwrap() {
+                pc_received_msg = Some(full);
+            }
+        }
+        match decode_protocol_packet(&pc_received_msg.unwrap()).unwrap() {
+            DecodedPacket::Encrypted { nonce, ciphertext } => {
+                let decrypted = decrypt_message(&pc_session_key, nonce, ciphertext).unwrap();
+                assert_eq!(decrypted, msg);
+            }
+            other => panic!("Expected Encrypted packet, got {other:?}"),
+        }
     }
 }

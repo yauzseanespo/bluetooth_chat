@@ -1,6 +1,70 @@
 /// Header size in bytes: flags (1) + seq_index (2 LE) + total_chunks (2 LE).
 pub const FRAME_HEADER_SIZE: usize = 5;
 
+/// 1-byte protocol prefix after frame reassembly: `0x01 || 32-byte X25519 Public Key`.
+pub const PACKET_TYPE_HANDSHAKE: u8 = 0x01;
+
+/// 1-byte protocol prefix after frame reassembly: `0x02 || 12-byte Nonce || AES-256-GCM Ciphertext`.
+pub const PACKET_TYPE_ENCRYPTED_MSG: u8 = 0x02;
+
+/// Encodes a 33-byte automatic X25519 handshake packet (`0x01 || pub_key`).
+pub fn encode_handshake_packet(public_key: &[u8; 32]) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(33);
+    pkt.push(PACKET_TYPE_HANDSHAKE);
+    pkt.extend_from_slice(public_key);
+    pkt
+}
+
+/// Encodes an encrypted chat packet (`0x02 || 12-byte nonce || ciphertext`).
+pub fn encode_encrypted_packet(nonce: &[u8], ciphertext: &[u8]) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(1 + nonce.len() + ciphertext.len());
+    pkt.push(PACKET_TYPE_ENCRYPTED_MSG);
+    pkt.extend_from_slice(nonce);
+    pkt.extend_from_slice(ciphertext);
+    pkt
+}
+
+/// Parsed application-level packet after `FrameAssembler` reassembly.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecodedPacket<'a> {
+    Handshake([u8; 32]),
+    Encrypted {
+        nonce: &'a [u8],
+        ciphertext: &'a [u8],
+    },
+    Plain(&'a [u8]),
+}
+
+/// Parses the 1-byte protocol prefix (`0x01` handshake, `0x02` encrypted message, or plain fallback).
+pub fn decode_protocol_packet(bytes: &[u8]) -> Result<DecodedPacket<'_>, String> {
+    match bytes.first().copied() {
+        Some(PACKET_TYPE_HANDSHAKE) => {
+            if bytes.len() != 33 {
+                return Err(format!(
+                    "Invalid handshake packet length: expected 33 bytes, got {}",
+                    bytes.len()
+                ));
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes[1..33]);
+            Ok(DecodedPacket::Handshake(key))
+        }
+        Some(PACKET_TYPE_ENCRYPTED_MSG) => {
+            if bytes.len() < 1 + 12 {
+                return Err(format!(
+                    "Encrypted packet too short for 12-byte nonce: {} bytes",
+                    bytes.len()
+                ));
+            }
+            Ok(DecodedPacket::Encrypted {
+                nonce: &bytes[1..13],
+                ciphertext: &bytes[13..],
+            })
+        }
+        _ => Ok(DecodedPacket::Plain(bytes)),
+    }
+}
+
 const FLAG_LAST_CHUNK: u8 = 0x01;
 
 /// Splits `data` into BLE MTU-sized chunks with a 5-byte framing header.

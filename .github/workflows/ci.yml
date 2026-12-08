@@ -44,6 +44,17 @@ jobs:
       - name: Run cargo test
         run: cargo test --workspace
 
+      - name: Build Windows Desktop Release (.exe)
+        if: matrix.os == 'windows-latest'
+        run: cargo build --release -p desktop
+
+      - name: Upload Windows Desktop (.exe) artifact
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bluetooth-chat-windows-desktop
+          path: target/release/desktop.exe
+
   android-apk:
     name: Build Android APK
     runs-on: ubuntu-latest
