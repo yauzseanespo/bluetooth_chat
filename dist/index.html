@@ -204,6 +204,8 @@
         <div class="msg sys">Tarama başlatmak için butona basın.</div>
       </div>
       <div class="key-box">
+        <span>Kimlik Parmak İzim (Ed25519):</span>
+        <input type="text" id="localFpInput" readonly />
         <span>Açık Anahtarım (X25519):</span>
         <input type="text" id="pubKeyInput" readonly />
         <span>Karşı Açık Anahtar (64 hex):</span>
@@ -246,6 +248,7 @@
     const peerPubInput = document.getElementById("peerPubInput");
     const kxBtn = document.getElementById("kxBtn");
     const advBtn = document.getElementById("advBtn");
+    const localFpInput = document.getElementById("localFpInput");
 
     let selectedDevice = null;
     let isAdvertising = false;
@@ -257,12 +260,18 @@
           isAdvertising = true;
           advBtn.textContent = "Yayını Durdur (Peripheral)";
           advBtn.style.background = "var(--success)";
+          msgInput.disabled = false;
+          sendBtn.disabled = false;
           addMsg("BLE GATT Server yayını başlatıldı.", "sys");
         } else {
           await invoke("stop_peripheral");
           isAdvertising = false;
           advBtn.textContent = "Yayın Başlat (Peripheral)";
           advBtn.style.background = "#475569";
+          if (!selectedDevice) {
+            msgInput.disabled = true;
+            sendBtn.disabled = true;
+          }
           addMsg("BLE GATT Server yayını durduruldu.", "sys");
         }
       } catch (err) {
@@ -282,6 +291,7 @@
       try {
         keyInput.value = await invoke("get_session_key");
         pubKeyInput.value = await invoke("get_public_key");
+        localFpInput.value = await invoke("get_identity_fingerprint");
       } catch (e) {
         addMsg("Anahtar yüklenemedi: " + e, "sys");
       }
@@ -335,16 +345,47 @@
     });
 
     async function connectTo(dev, itemEl) {
-      connStatus.textContent = `Bağlanılıyor: ${dev.name}...`;
+      connStatus.textContent = `Bağlanılıyor ve X25519 el sıkışması yapılıyor: ${dev.name}...`;
       try {
-        await invoke("connect_device", { device: dev, useMock: mockModeEl.checked });
+        const hs = await invoke("connect_device", { device: dev, useMock: mockModeEl.checked });
         document.querySelectorAll(".device-item").forEach((el) => el.classList.remove("active"));
         itemEl.classList.add("active");
         selectedDevice = dev;
-        connStatus.textContent = `Bağlı: ${dev.name} (${dev.address})`;
-        msgInput.disabled = false;
-        sendBtn.disabled = false;
-        addMsg(`${dev.name} cihazına bağlanıldı.`, "sys");
+        keyInput.value = hs.session_key_hex;
+
+        if (hs.trust_status === "KeyMismatch") {
+          connStatus.textContent = `MITM UYARISI: ${dev.name} kimlik anahtarı değişmiş!`;
+          msgInput.disabled = true;
+          sendBtn.disabled = true;
+          addMsg(`⚠️ UYARI: ${dev.name} (${dev.address}) Ed25519 kimlik anahtarı önceki kayıtla uyuşmuyor!`, "sys");
+          return;
+        }
+
+        if (hs.trust_status === "Trusted") {
+          connStatus.textContent = `Güvenli Bağlantı: ${dev.name} (${dev.address}) | SAS: ${hs.sas_code}`;
+          msgInput.disabled = false;
+          sendBtn.disabled = false;
+          addMsg(`✅ ${dev.name} doğrulandı ve HKDF-SHA256 oturum anahtarı atandı. SAS: ${hs.sas_code}`, "sys");
+        } else {
+          connStatus.textContent = `Onay Bekliyor: ${dev.name} | SAS: ${hs.sas_code} | Parmak İzi: ${hs.peer_fingerprint}`;
+          msgInput.disabled = false;
+          sendBtn.disabled = false;
+          addMsg(`🔐 El sıkışma tamamlandı. 6 haneli SAS Kodu: ${hs.sas_code} (Parmak izi: ${hs.peer_fingerprint})`, "sys");
+          if (hs.peer_identity_hex) {
+            const approveBtn = document.createElement("button");
+            approveBtn.textContent = `SAS Onayla (${hs.sas_code}) & Cihaza Güven`;
+            approveBtn.style.alignSelf = "center";
+            approveBtn.style.background = "var(--success)";
+            approveBtn.addEventListener("click", async () => {
+              await invoke("approve_peer", { address: dev.address, peerIdentityHex: hs.peer_identity_hex });
+              approveBtn.remove();
+              connStatus.textContent = `Güvenli Bağlantı: ${dev.name} (${dev.address}) | SAS: ${hs.sas_code}`;
+              addMsg(`✅ ${dev.name} güvenilen cihazlara kaydedildi.`, "sys");
+            });
+            messages.appendChild(approveBtn);
+            messages.scrollTop = messages.scrollHeight;
+          }
+        }
       } catch (err) {
         connStatus.textContent = "Bağlantı başarısız";
         addMsg(`Bağlantı hatası: ${err}`, "sys");
@@ -354,7 +395,7 @@
     chatForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const text = msgInput.value.trim();
-      if (!text || !selectedDevice) return;
+      if (!text || (!selectedDevice && !isAdvertising)) return;
       msgInput.value = "";
       try {
         await invoke("send_message", {
@@ -368,21 +409,41 @@
       }
     });
 
-    pollBtn.addEventListener("click", async () => {
+    let isPolling = false;
+
+    async function pollIncomingMessages(manual = false) {
+      if (isPolling) return;
+      isPolling = true;
       try {
-        const data = await invoke("receive_messages", {
+        const list = await invoke("receive_messages", {
           encrypted: encryptModeEl.checked,
           useMock: mockModeEl.checked
         });
-        if (data && data.length > 0) {
-          addMsg(data, "recv");
-        } else {
+        if (Array.isArray(list) && list.length > 0) {
+          for (const msg of list) {
+            addMsg(msg, "recv");
+          }
+        } else if (manual) {
           addMsg("Yeni mesaj yok.", "sys");
         }
       } catch (err) {
-        addMsg(`Alma hatası: ${err}`, "sys");
+        if (manual) {
+          addMsg(`Alma hatası: ${err}`, "sys");
+        }
+      } finally {
+        isPolling = false;
       }
+    }
+
+    pollBtn.addEventListener("click", () => {
+      pollIncomingMessages(true);
     });
+
+    setInterval(() => {
+      if (selectedDevice || isAdvertising) {
+        pollIncomingMessages(false);
+      }
+    }, 500);
   </script>
 </body>
 </html>

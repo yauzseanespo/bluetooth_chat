@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use windows::core::GUID;
@@ -25,14 +26,14 @@ struct PeripheralState {
 /// Windows BLE GATT Server (Peripheral) for accepting incoming connections and writes.
 pub struct WindowsBlePeripheral {
     state: Mutex<PeripheralState>,
-    rx_buffer: Arc<Mutex<Vec<u8>>>,
+    rx_buffer: Arc<Mutex<VecDeque<Vec<u8>>>>,
 }
 
 impl WindowsBlePeripheral {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(PeripheralState::default()),
-            rx_buffer: Arc::new(Mutex::new(Vec::new())),
+            rx_buffer: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -107,7 +108,7 @@ impl WindowsBlePeripheral {
                                                 let mut bytes = vec![0u8; len];
                                                 if reader.ReadBytes(&mut bytes).is_ok() {
                                                     if let Ok(mut rx_buf) = buf_ref.lock() {
-                                                        rx_buf.extend(bytes);
+                                                        rx_buf.push_back(bytes);
                                                     }
                                                 }
                                             }
@@ -200,10 +201,10 @@ impl WindowsBlePeripheral {
         Ok(())
     }
 
-    /// Drains and returns all bytes written to the RX characteristic so far.
-    pub fn take_received(&self) -> Vec<u8> {
+    /// Drains and returns all packets written to the RX characteristic, preserving packet boundaries.
+    pub fn take_received(&self) -> Vec<Vec<u8>> {
         let mut buf = self.rx_buffer.lock().unwrap();
-        std::mem::take(&mut *buf)
+        std::mem::take(&mut *buf).into_iter().collect()
     }
 }
 

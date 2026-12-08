@@ -1,7 +1,10 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bluetooth_core::bluetooth::{BluetoothAdapter, BluetoothDevice, MockAdapter};
-use bluetooth_core::encryption::{decrypt_message, encrypt_message, generate_key, KeyExchangePair};
+use bluetooth_core::encryption::{
+    compute_sas_code, decrypt_message, encrypt_message, generate_key, identity_fingerprint,
+    HandshakeHello, IdentityKeyPair, KeyExchangePair, PeerTrustStatus, TrustedPeers,
+};
 use bluetooth_core::framing::{chunk_message, FrameAssembler};
 #[cfg(target_os = "windows")]
 use bluetooth_core::windows_ble::WindowsBleAdapter;
@@ -34,11 +37,26 @@ impl From<BridgeDevice> for BluetoothDevice {
     }
 }
 
+/// Handshake output returned to Flutter upon BLE connection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BridgeHandshakeResult {
+    pub session_key: Vec<u8>,
+    pub sas_code: String,
+    pub peer_fingerprint: String,
+    pub local_fingerprint: String,
+    pub peer_identity_pub: Vec<u8>,
+    pub trusted: bool,
+    pub key_mismatch: bool,
+}
+
 struct BridgeState {
     runtime: Runtime,
     real_adapter: Arc<dyn BluetoothAdapter + Send + Sync>,
     mock_adapter: Arc<MockAdapter>,
     stream_sink: Mutex<Option<StreamSink<String>>>,
+    identity: IdentityKeyPair,
+    trusted_peers: Mutex<TrustedPeers>,
+    session_key: Mutex<[u8; 32]>,
     kx_pair: KeyExchangePair,
     assembler: Mutex<FrameAssembler>,
 }
@@ -61,6 +79,9 @@ impl BridgeState {
             real_adapter,
             mock_adapter: Arc::new(MockAdapter::new()),
             stream_sink: Mutex::new(None),
+            identity: IdentityKeyPair::generate(),
+            trusted_peers: Mutex::new(TrustedPeers::default()),
+            session_key: Mutex::new(generate_key()),
             kx_pair: KeyExchangePair::generate(),
             assembler: Mutex::new(FrameAssembler::new()),
         }
@@ -114,11 +135,106 @@ pub fn discover_devices(use_mock: bool) -> Result<Vec<BridgeDevice>, String> {
     Ok(devices)
 }
 
-/// Connects to the selected Bluetooth device.
+/// Connects to the selected Bluetooth device and initiates an automatic X25519 + Ed25519 handshake.
 pub fn connect_device(name: String, address: String, use_mock: bool) -> Result<(), String> {
+    let _ = connect_and_handshake(name, address, use_mock)?;
+    Ok(())
+}
+
+/// Connects to the device, performs an automatic X25519 + Ed25519 handshake, derives the
+/// HKDF-SHA256 AES-256-GCM session key, and returns the 6-digit SAS code and trust status.
+pub fn connect_and_handshake(
+    name: String,
+    address: String,
+    use_mock: bool,
+) -> Result<BridgeHandshakeResult, String> {
     let st = state();
-    let dev = BluetoothDevice { name, address };
-    st.runtime.block_on(st.adapter(use_mock).connect(&dev))
+    let dev = BluetoothDevice {
+        name,
+        address: address.clone(),
+    };
+    let adapter = st.adapter(use_mock);
+    st.runtime.block_on(adapter.connect(&dev))?;
+
+    let kx = KeyExchangePair::generate();
+    let local_hello = HandshakeHello::create(&st.identity, &kx);
+    let hello_bytes = serde_json::to_vec(&local_hello)
+        .map_err(|e| format!("Failed to serialize HandshakeHello: {e}"))?;
+    for frame in chunk_message(&hello_bytes, 20)? {
+        st.runtime.block_on(adapter.send(&frame))?;
+    }
+
+    let packets = st.runtime.block_on(adapter.receive()).unwrap_or_default();
+    let mut assembler = FrameAssembler::new();
+    let mut peer_hello_opt = None;
+    for packet in &packets {
+        if let Ok(Some(full)) = assembler.push_chunk(packet) {
+            if let Ok(parsed) = serde_json::from_slice::<HandshakeHello>(&full) {
+                peer_hello_opt = Some(parsed);
+            }
+        }
+    }
+
+    let local_fp = identity_fingerprint(&st.identity.public_bytes());
+    if let Some(peer_hello) = peer_hello_opt {
+        peer_hello.verify()?;
+        let shared = kx.derive_shared_key(&peer_hello.ephemeral_x25519_pub);
+        *st.session_key
+            .lock()
+            .map_err(|_| "Session key mutex poisoned".to_string())? = shared;
+        let sas_code = compute_sas_code(
+            &st.identity.public_bytes(),
+            &peer_hello.identity_pub,
+            &shared,
+        );
+        let peer_fp = identity_fingerprint(&peer_hello.identity_pub);
+        let trust = st
+            .trusted_peers
+            .lock()
+            .map_err(|_| "Trusted peers mutex poisoned".to_string())?
+            .check(&address, &peer_hello.identity_pub);
+        Ok(BridgeHandshakeResult {
+            session_key: shared.to_vec(),
+            sas_code,
+            peer_fingerprint: peer_fp,
+            local_fingerprint: local_fp,
+            peer_identity_pub: peer_hello.identity_pub.to_vec(),
+            trusted: trust == PeerTrustStatus::Trusted,
+            key_mismatch: trust == PeerTrustStatus::KeyMismatch,
+        })
+    } else {
+        let current = *st
+            .session_key
+            .lock()
+            .map_err(|_| "Session key mutex poisoned".to_string())?;
+        Ok(BridgeHandshakeResult {
+            session_key: current.to_vec(),
+            sas_code: "------".to_string(),
+            peer_fingerprint: "Pending".to_string(),
+            local_fingerprint: local_fp,
+            peer_identity_pub: Vec::new(),
+            trusted: false,
+            key_mismatch: false,
+        })
+    }
+}
+
+/// Approves a peer's Ed25519 identity key after SAS / QR verification.
+pub fn approve_peer(address: String, peer_identity_pub: Vec<u8>) -> Result<(), String> {
+    let peer_arr: [u8; 32] = peer_identity_pub
+        .try_into()
+        .map_err(|_| "Peer Ed25519 public key must be 32 bytes".to_string())?;
+    state()
+        .trusted_peers
+        .lock()
+        .map_err(|_| "Trusted peers mutex poisoned".to_string())?
+        .approve(address, peer_arr);
+    Ok(())
+}
+
+/// Returns this device's Ed25519 identity fingerprint for QR / SAS verification.
+pub fn get_identity_fingerprint() -> String {
+    identity_fingerprint(&state().identity.public_bytes())
 }
 
 /// Sends a plain UTF-8 message over the active Bluetooth connection.
@@ -148,18 +264,21 @@ pub fn send_encrypted_message(
     Ok(payload)
 }
 
-/// Receives raw bytes from the active Bluetooth adapter and forwards UTF-8 text to the sink if set.
-pub fn receive_messages(use_mock: bool) -> Result<Vec<u8>, String> {
+/// Receives pending BLE packets from the active adapter, preserving per-packet boundaries,
+/// and forwards each packet's UTF-8 text to the Flutter sink if set.
+pub fn receive_messages(use_mock: bool) -> Result<Vec<Vec<u8>>, String> {
     let st = state();
-    let bytes = st.runtime.block_on(st.adapter(use_mock).receive())?;
-    if !bytes.is_empty() {
+    let packets = st.runtime.block_on(st.adapter(use_mock).receive())?;
+    if !packets.is_empty() {
         if let Ok(guard) = st.stream_sink.lock() {
             if let Some(ref sink) = *guard {
-                sink.add(String::from_utf8_lossy(&bytes).to_string());
+                for pkt in &packets {
+                    sink.add(String::from_utf8_lossy(pkt).to_string());
+                }
             }
         }
     }
-    Ok(bytes)
+    Ok(packets)
 }
 
 /// Generates a random 32-byte AES-256-GCM session key.
@@ -231,9 +350,13 @@ pub fn push_incoming_chunk(chunk: Vec<u8>) -> Result<Option<Vec<u8>>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    static TEST_LOCK: StdMutex<()> = StdMutex::new(());
 
     #[test]
     fn bridge_mock_plain_and_encrypted_flow() {
+        let _guard = TEST_LOCK.lock().unwrap();
         assert_eq!(hello(), 42);
 
         let devices = discover_devices(true).expect("discover");
@@ -243,10 +366,12 @@ mod tests {
 
         connect_device(dev.name.clone(), dev.address.clone(), true).expect("connect");
 
-        // Plain message test
+        // Plain message test (packet boundaries preserved and buffer drained)
         send_plain_message("Merhaba Flutter".to_string(), true).expect("send plain");
         let received = receive_messages(true).expect("receive plain");
-        assert!(String::from_utf8_lossy(&received).contains("Merhaba Flutter"));
+        assert_eq!(received.len(), 1);
+        assert_eq!(String::from_utf8_lossy(&received[0]), "Merhaba Flutter");
+        assert!(receive_messages(true).expect("drained").is_empty());
 
         // Encrypted message round-trip via fresh key & payload verification
         let key = generate_encryption_key();
@@ -293,5 +418,22 @@ mod tests {
         let full_payload = assembled.expect("complete payload");
         let decrypted = decrypt_payload(bridge_shared, full_payload).unwrap();
         assert_eq!(decrypted, text);
+    }
+
+    #[test]
+    fn bridge_auto_handshake_sas_and_approve() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let hs = connect_and_handshake("MockDevice".into(), "00:11:22:33:44:55".into(), true)
+            .expect("handshake");
+        assert_eq!(hs.session_key.len(), 32);
+        assert_eq!(hs.sas_code.len(), 6);
+        assert!(!hs.local_fingerprint.is_empty());
+        assert!(!hs.key_mismatch);
+
+        approve_peer("00:11:22:33:44:55".into(), hs.peer_identity_pub.clone())
+            .expect("approve");
+        let hs2 = connect_and_handshake("MockDevice".into(), "00:11:22:33:44:55".into(), true)
+            .expect("handshake 2");
+        assert!(hs2.trusted);
     }
 }

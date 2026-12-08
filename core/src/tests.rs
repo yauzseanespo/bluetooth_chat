@@ -19,13 +19,18 @@ mod tests {
             let key = generate_key();
             let plaintext = b"Hello Bluetooth";
             let (nonce, ciphertext) = encrypt_message(&key, plaintext).expect("encryption");
-            // Send encrypted data
+            // Send encrypted data as two separate packets
             assert!(adapter.send(&ciphertext).await.is_ok());
-            // Receive (should be same ciphertext)
-            let recv = adapter.receive().await.expect("receive");
-            assert_eq!(recv, ciphertext);
+            assert!(adapter.send(b"second").await.is_ok());
+            // Receive preserves packet boundaries
+            let packets = adapter.receive().await.expect("receive");
+            assert_eq!(packets.len(), 2);
+            assert_eq!(packets[0], ciphertext);
+            assert_eq!(packets[1], b"second");
+            // Buffer must be drained (no duplicate delivery)
+            assert!(adapter.receive().await.unwrap().is_empty());
             // Decrypt
-            let decrypted = decrypt_message(&key, &nonce, &recv).expect("decryption");
+            let decrypted = decrypt_message(&key, &nonce, &packets[0]).expect("decryption");
             assert_eq!(decrypted, plaintext);
         });
     }
@@ -137,5 +142,56 @@ mod tests {
         // Notifying before starting GATT service provider should fail cleanly
         let err = peripheral.notify(b"hello").unwrap_err();
         assert!(err.contains("not started"));
+    }
+
+    #[test]
+    fn ed25519_signed_handshake_sas_and_mitm_detection() {
+        use super::super::encryption::{
+            compute_sas_code, decrypt_message, encrypt_message, identity_fingerprint,
+            HandshakeHello, IdentityKeyPair, KeyExchangePair, PeerTrustStatus, TrustedPeers,
+        };
+
+        let alice_id = IdentityKeyPair::generate();
+        let bob_id = IdentityKeyPair::generate();
+        let alice_kx = KeyExchangePair::generate();
+        let bob_kx = KeyExchangePair::generate();
+
+        let alice_hello = HandshakeHello::create(&alice_id, &alice_kx);
+        let bob_hello = HandshakeHello::create(&bob_id, &bob_kx);
+
+        assert!(alice_hello.verify().is_ok());
+        assert!(bob_hello.verify().is_ok());
+
+        // Tampered ephemeral key must fail Ed25519 verification (MITM protection)
+        let mut tampered = alice_hello.clone();
+        tampered.ephemeral_x25519_pub[0] ^= 0xFF;
+        assert!(tampered.verify().is_err());
+
+        // Derive HKDF-SHA256 session keys
+        let alice_key = alice_kx.derive_shared_key(&bob_hello.ephemeral_x25519_pub);
+        let bob_key = bob_kx.derive_shared_key(&alice_hello.ephemeral_x25519_pub);
+        assert_eq!(alice_key, bob_key);
+
+        // Both sides compute identical 6-digit SAS code
+        let sas_alice = compute_sas_code(&alice_id.public_bytes(), &bob_id.public_bytes(), &alice_key);
+        let sas_bob = compute_sas_code(&bob_id.public_bytes(), &alice_id.public_bytes(), &bob_key);
+        assert_eq!(sas_alice.len(), 6);
+        assert_eq!(sas_alice, sas_bob);
+        assert!(!identity_fingerprint(&bob_id.public_bytes()).is_empty());
+
+        // TrustedPeers MITM check
+        let mut trust = TrustedPeers::default();
+        let bob_addr = "AA:BB:CC:DD:EE:FF";
+        assert_eq!(trust.check(bob_addr, &bob_id.public_bytes()), PeerTrustStatus::Unverified);
+        trust.approve(bob_addr.to_string(), bob_id.public_bytes());
+        assert_eq!(trust.check(bob_addr, &bob_id.public_bytes()), PeerTrustStatus::Trusted);
+
+        let impostor_id = IdentityKeyPair::generate();
+        assert_eq!(trust.check(bob_addr, &impostor_id.public_bytes()), PeerTrustStatus::KeyMismatch);
+
+        // AES-256-GCM encryption with HKDF-derived key
+        let (nonce, ct) = encrypt_message(&alice_key, b"Authenticated BLE chat").unwrap();
+        let pt = decrypt_message(&bob_key, &nonce, &ct).unwrap();
+        assert_eq!(pt, b"Authenticated BLE chat");
     }
 }

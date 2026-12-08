@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,6 +17,8 @@ use windows::Storage::Streams::{DataReader, DataWriter};
 
 use crate::bluetooth::{BluetoothAdapter, BluetoothDevice};
 
+type RxQueue = Arc<Mutex<VecDeque<Vec<u8>>>>;
+
 #[derive(Default)]
 struct ConnectionState {
     device: Option<BluetoothLEDevice>,
@@ -28,7 +30,7 @@ struct ConnectionState {
 pub struct WindowsBleAdapter {
     scan_duration: Duration,
     state: Mutex<ConnectionState>,
-    rx_buffer: Arc<Mutex<Vec<u8>>>,
+    rx_buffer: RxQueue,
 }
 
 impl WindowsBleAdapter {
@@ -40,7 +42,7 @@ impl WindowsBleAdapter {
         Self {
             scan_duration,
             state: Mutex::new(ConnectionState::default()),
-            rx_buffer: Arc::new(Mutex::new(Vec::new())),
+            rx_buffer: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -151,7 +153,71 @@ impl BluetoothAdapter for WindowsBleAdapter {
 
     async fn connect(&self, device: &BluetoothDevice) -> Result<(), String> {
         let addr = Self::parse_address(&device.address)?;
+        let rx_queue = Arc::clone(&self.rx_buffer);
 
+        // WinRT `.get()` calls block the calling thread; run them on the blocking pool.
+        let (ble_device, tx_char, rx_char) =
+            tokio::task::spawn_blocking(move || Self::connect_blocking(addr, rx_queue))
+                .await
+                .map_err(|e| format!("BLE connect task failed: {e}"))??;
+
+        let mut state = self.state.lock().unwrap();
+        state.device = Some(ble_device);
+        state.tx_characteristic = tx_char;
+        state.rx_characteristic = rx_char;
+        Ok(())
+    }
+
+    async fn send(&self, data: &[u8]) -> Result<(), String> {
+        let tx = {
+            let state = self.state.lock().unwrap();
+            state
+                .tx_characteristic
+                .clone()
+                .ok_or_else(|| "Not connected to a writable BLE characteristic".to_string())?
+        };
+        let payload = data.to_vec();
+
+        tokio::task::spawn_blocking(move || Self::write_blocking(&tx, &payload))
+            .await
+            .map_err(|e| format!("BLE write task failed: {e}"))?
+    }
+
+    async fn receive(&self) -> Result<Vec<Vec<u8>>, String> {
+        let mut buf = self.rx_buffer.lock().unwrap();
+        Ok(std::mem::take(&mut *buf).into_iter().collect())
+    }
+}
+
+type ConnectedHandles = (
+    BluetoothLEDevice,
+    Option<GattCharacteristic>,
+    Option<GattCharacteristic>,
+);
+
+impl WindowsBleAdapter {
+    fn write_blocking(tx: &GattCharacteristic, data: &[u8]) -> Result<(), String> {
+        let writer = DataWriter::new().map_err(|e| format!("DataWriter::new failed: {e}"))?;
+        writer
+            .WriteBytes(data)
+            .map_err(|e| format!("DataWriter::WriteBytes failed: {e}"))?;
+        let buffer = writer
+            .DetachBuffer()
+            .map_err(|e| format!("DataWriter::DetachBuffer failed: {e}"))?;
+
+        let status = tx
+            .WriteValueAsync(&buffer)
+            .map_err(|e| format!("WriteValueAsync failed: {e}"))?
+            .get()
+            .map_err(|e| format!("GATT write failed: {e}"))?;
+
+        if status != GattCommunicationStatus::Success {
+            return Err(format!("GATT write returned non-success status: {status:?}"));
+        }
+        Ok(())
+    }
+
+    fn connect_blocking(addr: u64, rx_queue: RxQueue) -> Result<ConnectedHandles, String> {
         let ble_device = BluetoothLEDevice::FromBluetoothAddressAsync(addr)
             .map_err(|e| format!("FromBluetoothAddressAsync failed: {e}"))?
             .get()
@@ -220,7 +286,7 @@ impl BluetoothAdapter for WindowsBleAdapter {
         }
 
         if let Some(ref rx) = rx_char {
-            let buffer_clone = Arc::clone(&self.rx_buffer);
+            let buffer_clone = Arc::clone(&rx_queue);
             let value_handler = TypedEventHandler::new(
                 move |_ch: &Option<GattCharacteristic>, args: &Option<GattValueChangedEventArgs>| {
                     if let Some(args) = args {
@@ -230,7 +296,7 @@ impl BluetoothAdapter for WindowsBleAdapter {
                                     let mut bytes = vec![0u8; len as usize];
                                     if reader.ReadBytes(&mut bytes).is_ok() {
                                         if let Ok(mut rx_buf) = buffer_clone.lock() {
-                                            rx_buf.extend(bytes);
+                                            rx_buf.push_back(bytes);
                                         }
                                     }
                                 }
@@ -252,46 +318,7 @@ impl BluetoothAdapter for WindowsBleAdapter {
                 .get();
         }
 
-        let mut state = self.state.lock().unwrap();
-        state.device = Some(ble_device);
-        state.tx_characteristic = tx_char;
-        state.rx_characteristic = rx_char;
-
-        Ok(())
-    }
-
-    async fn send(&self, data: &[u8]) -> Result<(), String> {
-        let tx = {
-            let state = self.state.lock().unwrap();
-            state
-                .tx_characteristic
-                .clone()
-                .ok_or_else(|| "Not connected to a writable BLE characteristic".to_string())?
-        };
-
-        let writer = DataWriter::new().map_err(|e| format!("DataWriter::new failed: {e}"))?;
-        writer
-            .WriteBytes(data)
-            .map_err(|e| format!("DataWriter::WriteBytes failed: {e}"))?;
-        let buffer = writer
-            .DetachBuffer()
-            .map_err(|e| format!("DataWriter::DetachBuffer failed: {e}"))?;
-
-        let status = tx
-            .WriteValueAsync(&buffer)
-            .map_err(|e| format!("WriteValueAsync failed: {e}"))?
-            .get()
-            .map_err(|e| format!("GATT write failed: {e}"))?;
-
-        if status != GattCommunicationStatus::Success {
-            return Err(format!("GATT write returned non-success status: {status:?}"));
-        }
-
-        Ok(())
-    }
-
-    async fn receive(&self) -> Result<Vec<u8>, String> {
-        let mut buf = self.rx_buffer.lock().unwrap();
-        Ok(std::mem::take(&mut *buf))
+        Ok((ble_device, tx_char, rx_char))
     }
 }
+

@@ -37,6 +37,10 @@ class MainActivity : AppCompatActivity() {
     private val assembler = FrameAssembler()
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private val writeLock = Any()
+    private val writeQueue = ArrayDeque<ByteArray>()
+    private var isWriting = false
+
     private lateinit var statusText: TextView
     private lateinit var keyInput: EditText
     private lateinit var encryptSwitch: CheckBox
@@ -206,9 +210,111 @@ class MainActivity : AppCompatActivity() {
 
     private var activeScanCallback: ScanCallback? = null
 
+    private fun resetWriteQueue() {
+        synchronized(writeLock) {
+            writeQueue.clear()
+            isWriting = false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun writeGattCharacteristicCompat(
+        g: BluetoothGatt,
+        ch: BluetoothGattCharacteristic,
+        data: ByteArray
+    ): Boolean {
+        val writeType = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeCharacteristic(ch, data, writeType) == BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            run {
+                ch.writeType = writeType
+                ch.value = data
+                g.writeCharacteristic(ch)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun writeGattDescriptorCompat(
+        g: BluetoothGatt,
+        desc: BluetoothGattDescriptor,
+        value: ByteArray
+    ): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeDescriptor(desc, value) == BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            run {
+                desc.value = value
+                g.writeDescriptor(desc)
+            }
+        }
+    }
+
+    private fun enqueueFrames(frames: List<ByteArray>) {
+        val g = gatt ?: return
+        val target = rxChar ?: return
+        var firstPacket: ByteArray? = null
+        synchronized(writeLock) {
+            for (frame in frames) {
+                writeQueue.addLast(frame)
+            }
+            if (!isWriting && writeQueue.isNotEmpty()) {
+                isWriting = true
+                firstPacket = writeQueue.removeFirst()
+            }
+        }
+        firstPacket?.let { pkt ->
+            if (!writeGattCharacteristicCompat(g, target, pkt)) {
+                resetWriteQueue()
+                mainHandler.post { appendLog("Gönderme hatası: GATT yazma başlatılamadı.") }
+            }
+        }
+    }
+
+    private fun drainNextQueuedPacket(g: BluetoothGatt, target: BluetoothGattCharacteristic) {
+        val nextPacket: ByteArray? = synchronized(writeLock) {
+            if (writeQueue.isNotEmpty()) {
+                writeQueue.removeFirst()
+            } else {
+                isWriting = false
+                null
+            }
+        }
+        nextPacket?.let { pkt ->
+            if (!writeGattCharacteristicCompat(g, target, pkt)) {
+                resetWriteQueue()
+                mainHandler.post { appendLog("Gönderme hatası: Sıradaki GATT paketi yazılamadı.") }
+            }
+        }
+    }
+
+    private fun handleIncomingChunk(chunk: ByteArray) {
+        val full = assembler.pushChunk(chunk) ?: return
+        val text = try {
+            if (encryptSwitch.isChecked) {
+                val key = CryptoAndFraming.hexToBytes32(keyInput.text.toString())
+                String(CryptoAndFraming.decryptAesGcm(key, full), Charsets.UTF_8)
+            } else {
+                String(full, Charsets.UTF_8)
+            }
+        } catch (e: Exception) {
+            "[Çözme hatası: ${e.message}]"
+        }
+        mainHandler.post { appendLog("Karşı: $text") }
+    }
+
     @SuppressLint("MissingPermission")
     private fun connectToDevice(device: BluetoothDevice) {
         statusText.text = "Bağlanılıyor: ${device.address}..."
+        resetWriteQueue()
+        assembler.reset()
         gatt?.close()
         gatt = device.connectGatt(this, false, object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
@@ -216,6 +322,8 @@ class MainActivity : AppCompatActivity() {
                     mainHandler.post { statusText.text = "Bağlı (${device.address}), servisler aranıyor..." }
                     g.discoverServices()
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    resetWriteQueue()
+                    assembler.reset()
                     mainHandler.post {
                         statusText.text = "Bağlantı kesildi"
                         sendBtn.isEnabled = false
@@ -246,8 +354,11 @@ class MainActivity : AppCompatActivity() {
                 txChar?.let { tx ->
                     g.setCharacteristicNotification(tx, true)
                     tx.getDescriptor(CCCD_UUID)?.let { desc ->
-                        desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        g.writeDescriptor(desc)
+                        writeGattDescriptorCompat(
+                            g,
+                            desc,
+                            BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        )
                     }
                 }
 
@@ -262,20 +373,37 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
-                val chunk = ch.value ?: return
-                val full = assembler.pushChunk(chunk) ?: return
-                val text = try {
-                    if (encryptSwitch.isChecked) {
-                        val key = CryptoAndFraming.hexToBytes32(keyInput.text.toString())
-                        String(CryptoAndFraming.decryptAesGcm(key, full), Charsets.UTF_8)
-                    } else {
-                        String(full, Charsets.UTF_8)
+            override fun onCharacteristicWrite(
+                g: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                status: Int
+            ) {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    resetWriteQueue()
+                    mainHandler.post {
+                        appendLog("GATT yazma hatası (status=$status)")
                     }
-                } catch (e: Exception) {
-                    "[Çözme hatası: ${e.message}]"
+                    return
                 }
-                mainHandler.post { appendLog("Karşı: $text") }
+                val target = rxChar ?: characteristic
+                drainNextQueuedPacket(g, target)
+            }
+
+            override fun onCharacteristicChanged(
+                g: BluetoothGatt,
+                ch: BluetoothGattCharacteristic,
+                value: ByteArray
+            ) {
+                handleIncomingChunk(value)
+            }
+
+            @Deprecated("Deprecated in API 33")
+            override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                    @Suppress("DEPRECATION")
+                    val chunk = ch.value ?: return
+                    handleIncomingChunk(chunk)
+                }
             }
         })
     }
@@ -283,8 +411,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("MissingPermission")
     private fun sendCurrentMessage() {
         val text = msgInput.text.toString().trim()
-        val target = rxChar ?: return
-        val g = gatt ?: return
+        if (rxChar == null || gatt == null) return
         if (text.isEmpty()) return
 
         try {
@@ -296,13 +423,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             val frames = CryptoAndFraming.chunkMessage(payload, 20)
-            Thread {
-                for (frame in frames) {
-                    target.value = frame
-                    g.writeCharacteristic(target)
-                    Thread.sleep(30)
-                }
-            }.start()
+            enqueueFrames(frames)
 
             msgInput.setText("")
             appendLog("Ben: $text")
