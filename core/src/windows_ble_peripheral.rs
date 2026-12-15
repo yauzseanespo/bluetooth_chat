@@ -33,6 +33,12 @@ struct PeripheralState {
     advertising: bool,
 }
 
+/// Converts WinRT `GattSession::MaxPduSize` (`ATT_MTU`) to the usable GATT Write/Notify
+/// payload size (`ATT_MTU - 3`, clamped to `20..=244`).
+pub(crate) fn att_payload_from_max_pdu(max_pdu: usize) -> usize {
+    max_pdu.saturating_sub(3).clamp(20, 244)
+}
+
 /// Windows BLE GATT Server (Peripheral) for accepting incoming connections and writes.
 pub struct WindowsBlePeripheral {
     state: Mutex<PeripheralState>,
@@ -229,7 +235,7 @@ impl WindowsBlePeripheral {
                             for client in clients {
                                 if let Ok(session) = client.Session() {
                                     if let Ok(pdu) = session.MaxPduSize() {
-                                        let clamped = (pdu as usize).clamp(20, 244);
+                                        let clamped = att_payload_from_max_pdu(pdu as usize);
                                         min_mtu = Some(match min_mtu {
                                             Some(cur) => cur.min(clamped),
                                             None => clamped,

@@ -21,7 +21,9 @@ use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Storage::Streams::{DataReader, DataWriter};
 
 use crate::bluetooth::{BluetoothAdapter, BluetoothDevice};
-use crate::windows_ble_peripheral::{CHAT_RX_CHAR_UUID, CHAT_SERVICE_UUID, CHAT_TX_CHAR_UUID};
+use crate::windows_ble_peripheral::{
+    att_payload_from_max_pdu, CHAT_RX_CHAR_UUID, CHAT_SERVICE_UUID, CHAT_TX_CHAR_UUID,
+};
 
 type RxQueue = Arc<Mutex<VecDeque<Vec<u8>>>>;
 
@@ -380,12 +382,18 @@ impl WindowsBleAdapter {
 
         for service in services {
             let is_chat_service = service.Uuid().ok() == Some(CHAT_SERVICE_UUID);
-            let chars_result = match service.GetCharacteristicsAsync() {
-                Ok(op) => match op.get() {
-                    Ok(res) => res,
+            let chars_result = match service
+                .GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached)
+                .and_then(|op| op.get())
+            {
+                Ok(res) if res.Status().ok() == Some(GattCommunicationStatus::Success) => res,
+                _ => match service.GetCharacteristicsAsync() {
+                    Ok(op) => match op.get() {
+                        Ok(res) => res,
+                        Err(_) => continue,
+                    },
                     Err(_) => continue,
                 },
-                Err(_) => continue,
             };
 
             if chars_result.Status().ok() != Some(GattCommunicationStatus::Success) {
@@ -513,7 +521,8 @@ impl WindowsBleAdapter {
             if let Ok(op) = GattSession::FromDeviceIdAsync(&device_id) {
                 if let Ok(session) = op.get() {
                     if let Ok(pdu) = session.MaxPduSize() {
-                        negotiated_mtu.store((pdu as usize).clamp(20, 244), Ordering::SeqCst);
+                        negotiated_mtu
+                            .store(att_payload_from_max_pdu(pdu as usize), Ordering::SeqCst);
                     }
                     let mtu_flag = Arc::clone(&negotiated_mtu);
                     mtu_token = session
@@ -521,8 +530,10 @@ impl WindowsBleAdapter {
                             move |sender: &Option<GattSession>, _args: &Option<IInspectable>| {
                                 if let Some(sess) = sender {
                                     if let Ok(pdu) = sess.MaxPduSize() {
-                                        mtu_flag
-                                            .store((pdu as usize).clamp(20, 244), Ordering::SeqCst);
+                                        mtu_flag.store(
+                                            att_payload_from_max_pdu(pdu as usize),
+                                            Ordering::SeqCst,
+                                        );
                                     }
                                 }
                                 Ok(())

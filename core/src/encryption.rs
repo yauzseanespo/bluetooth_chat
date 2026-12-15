@@ -29,6 +29,13 @@ impl KeyExchangePair {
         Self { secret, public }
     }
 
+    /// Reconstruct an X25519 key pair from 32 secret scalar bytes (primarily for deterministic tests).
+    pub fn from_secret_bytes(secret_bytes: [u8; 32]) -> Self {
+        let secret = StaticSecret::from(secret_bytes);
+        let public = PublicKey::from(&secret);
+        Self { secret, public }
+    }
+
     /// Return the 32-byte public key to send to the peer.
     pub fn public_bytes(&self) -> [u8; 32] {
         *self.public.as_bytes()

@@ -247,4 +247,41 @@ class CryptoAndFramingTest {
         assertEquals(100, CryptoAndFraming.computeTransferPercent(10, 10))
         assertEquals(100, CryptoAndFraming.computeTransferPercent(15, 10))
     }
+
+    @Test
+    fun crossLanguageX25519And0x02AesGcmWireVector() {
+        val alice = CryptoAndFraming.X25519KeyPair.fromSecretBytes(ByteArray(32) { 0x11 })
+        val bob = CryptoAndFraming.X25519KeyPair.fromSecretBytes(ByteArray(32) { 0x22 })
+
+        assertEquals(
+            "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13",
+            CryptoAndFraming.bytesToHex(alice.publicBytes)
+        )
+        assertEquals(
+            "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20",
+            CryptoAndFraming.bytesToHex(bob.publicBytes)
+        )
+
+        val aliceKey = alice.deriveSharedAesKey(bob.publicBytes)
+        val bobKey = bob.deriveSharedAesKey(alice.publicBytes)
+        assertArrayEquals(aliceKey, bobKey)
+        assertEquals(
+            "92692f78d1b9f56a4de37fb6e8c5789460e34506275c74312ee0bde5f87b3bf8",
+            CryptoAndFraming.bytesToHex(aliceKey)
+        )
+        assertEquals("92692f78d1b9f56a", CryptoAndFraming.first8Hex(aliceKey))
+
+        val wireBytes = CryptoAndFraming.hexToBytes(
+            "020000000000000001333333333333333333333333a247904e6adacf07d88dbe45af9442975b22b60d913f672a10e7eda5c4aab8ad54"
+        )!!
+        assertEquals(CryptoAndFraming.PACKET_TYPE_ENCRYPTED_MSG, wireBytes[0])
+
+        val guard = CryptoAndFraming.ReplayGuard()
+        val plaintext = CryptoAndFraming.decryptEncryptedPacket(
+            aliceKey,
+            wireBytes.copyOfRange(1, wireBytes.size),
+            guard
+        )
+        assertEquals("Merhaba BLE 2026!", String(plaintext, Charsets.UTF_8))
+    }
 }

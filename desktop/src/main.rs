@@ -263,6 +263,38 @@ fn reassemble_packets(assembler: &mut FrameAssembler, packets: &[Vec<u8>]) -> Ve
     completed
 }
 
+fn bytes_hex_prefix(bytes: &[u8], n: usize) -> String {
+    bytes.iter().take(n).map(|b| format!("{b:02x}")).collect()
+}
+
+fn bytes_hex_suffix(bytes: &[u8], n: usize) -> String {
+    let start = bytes.len().saturating_sub(n);
+    bytes[start..]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn maybe_log_dbg_key(
+    state: &AppState,
+    was_ready: bool,
+    proto: &str,
+    use_mock: bool,
+) -> Option<String> {
+    if was_ready || !state.handshake_ready.lock().map(|g| *g).unwrap_or(false) {
+        return None;
+    }
+    let key = state.session_key.lock().ok()?;
+    let line = format!(
+        "[DBG-KEY] AES-256 key[0..8]={} (proto={}, mtu={}B)",
+        bytes_hex_prefix(key.as_slice(), 8),
+        proto,
+        state.active_mtu(use_mock)
+    );
+    eprintln!("{line}");
+    Some(line)
+}
+
 fn check_send_allowed(
     handshake_ready: &Mutex<bool>,
     trust_status: &Mutex<PeerTrustStatus>,
@@ -366,6 +398,19 @@ fn handle_incoming_signed_handshake(
         return Ok(SignedHandshakeOutcome::InvalidSignature(
             "[Güvenlik: Ed25519 el sıkışma imzası geçersiz (olası MITM)!]".to_string(),
         ));
+    }
+
+    let already_ready = *handshake_ready
+        .lock()
+        .map_err(|_| "Handshake ready lock poisoned".to_string())?;
+    if already_ready {
+        let current_status = *trust_status_out
+            .lock()
+            .map_err(|_| "Trust status lock poisoned".to_string())?;
+        return Ok(SignedHandshakeOutcome::Accepted {
+            reply_packet: None,
+            trust_status: current_status,
+        });
     }
 
     let (shared, local_reply_hello) = {
@@ -490,6 +535,13 @@ fn handle_incoming_handshake(
     trust_status_out: &Mutex<PeerTrustStatus>,
     handshake_authenticated_out: &Mutex<bool>,
 ) -> Result<Option<Vec<u8>>, String> {
+    let already_ready = *handshake_ready
+        .lock()
+        .map_err(|_| "Handshake ready lock poisoned".to_string())?;
+    if already_ready {
+        return Ok(None);
+    }
+
     let (shared, local_pub) = {
         let kx = kx_pair
             .lock()
@@ -731,25 +783,24 @@ async fn connect_device(
     };
 
     for msg in completed {
+        let was_ready = state.handshake_ready.lock().map(|g| *g).unwrap_or(false);
         match decode_protocol_packet(&msg) {
             Ok(DecodedPacket::SignedHandshake(hello)) => {
                 match state.process_signed_handshake(&hello)? {
                     SignedHandshakeOutcome::InvalidSignature(err_msg) => {
                         return Err(err_msg);
                     }
-                    SignedHandshakeOutcome::Accepted {
-                        reply_packet: Some(reply_pkt),
-                        ..
-                    } => {
-                        send_framed_payload(&reply_pkt, use_mock, &state).await?;
+                    SignedHandshakeOutcome::Accepted { reply_packet, .. } => {
+                        let _ = maybe_log_dbg_key(&state, was_ready, "0x04", use_mock);
+                        if let Some(reply_pkt) = reply_packet {
+                            send_framed_payload(&reply_pkt, use_mock, &state).await?;
+                        }
                     }
-                    SignedHandshakeOutcome::Accepted {
-                        reply_packet: None, ..
-                    } => {}
                 }
             }
             Ok(DecodedPacket::Handshake(peer_pub)) => {
                 if let Some(reply_pkt) = state.process_legacy_handshake(peer_pub)? {
+                    let _ = maybe_log_dbg_key(&state, was_ready, "0x01", use_mock);
                     send_framed_payload(&reply_pkt, use_mock, &state).await?;
                 }
             }
@@ -795,9 +846,9 @@ async fn send_message(
     encrypted: bool,
     use_mock: bool,
     state: tauri::State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     state.encrypt_enabled.store(encrypted, Ordering::SeqCst);
-    let payload = if encrypted {
+    let (seq_num, payload) = if encrypted {
         state.ensure_handshake_ready()?;
         let key = {
             *state
@@ -808,16 +859,25 @@ async fn send_message(
         let seq = state.tx_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (nonce, ciphertext) =
             encrypt_message_with_aad(&key, &seq.to_be_bytes(), message.as_bytes())?;
-        encode_encrypted_packet(seq, &nonce, &ciphertext)
+        (seq, encode_encrypted_packet(seq, &nonce, &ciphertext))
     } else {
-        message.clone().into_bytes()
+        (0u64, message.clone().into_bytes())
     };
 
     send_framed_payload(&payload, use_mock, &state).await?;
+    let dbg_line = format!(
+        "[DBG-TX] sent_len={} first8={} last8={} seq={} mtu={}",
+        payload.len(),
+        bytes_hex_prefix(&payload, 8),
+        bytes_hex_suffix(&payload, 8),
+        seq_num,
+        state.active_mtu(use_mock)
+    );
+    eprintln!("{dbg_line}");
     let _ = state
         .history
         .append(ChatHistoryEntry::text_message("sent", message));
-    Ok(())
+    Ok(dbg_line)
 }
 
 #[tauri::command]
@@ -962,23 +1022,27 @@ async fn drain_incoming_ble(
     for bytes in completed {
         match decode_protocol_packet(&bytes) {
             Ok(DecodedPacket::SignedHandshake(hello)) => {
+                let was_ready = state.handshake_ready.lock().map(|g| *g).unwrap_or(false);
                 match state.process_signed_handshake(&hello)? {
                     SignedHandshakeOutcome::InvalidSignature(warning) => {
                         outcome.messages.push(warning);
                     }
-                    SignedHandshakeOutcome::Accepted {
-                        reply_packet: Some(reply_pkt),
-                        ..
-                    } => {
-                        pending_replies.push(reply_pkt);
+                    SignedHandshakeOutcome::Accepted { reply_packet, .. } => {
+                        if let Some(dbg_key) = maybe_log_dbg_key(state, was_ready, "0x04", use_mock) {
+                            outcome.messages.push(dbg_key);
+                        }
+                        if let Some(reply_pkt) = reply_packet {
+                            pending_replies.push(reply_pkt);
+                        }
                     }
-                    SignedHandshakeOutcome::Accepted {
-                        reply_packet: None, ..
-                    } => {}
                 }
             }
             Ok(DecodedPacket::Handshake(peer_pub)) => {
+                let was_ready = state.handshake_ready.lock().map(|g| *g).unwrap_or(false);
                 if let Some(reply_pkt) = state.process_legacy_handshake(peer_pub)? {
+                    if let Some(dbg_key) = maybe_log_dbg_key(state, was_ready, "0x01", use_mock) {
+                        outcome.messages.push(dbg_key);
+                    }
                     pending_replies.push(reply_pkt);
                 }
             }
@@ -988,6 +1052,26 @@ async fn drain_incoming_ble(
                 nonce,
                 ciphertext,
             }) => {
+                let trust = *state
+                    .trust_status
+                    .lock()
+                    .map_err(|_| "Trust status lock poisoned".to_string())?;
+                if trust == PeerTrustStatus::KeyMismatch {
+                    outcome.messages.push(
+                        "[Güvenlik: MITM (KeyMismatch) nedeniyle gelen paket engellendi]"
+                            .to_string(),
+                    );
+                    continue;
+                }
+                let dbg_rx = format!(
+                    "[DBG-RX] recv_len={} first8={} last8={} seq={}",
+                    bytes.len(),
+                    bytes_hex_prefix(&bytes, 8),
+                    bytes_hex_suffix(&bytes, 8),
+                    seq
+                );
+                eprintln!("{dbg_rx}");
+                outcome.messages.push(dbg_rx);
                 let key = *state
                     .session_key
                     .lock()
@@ -1020,6 +1104,17 @@ async fn drain_incoming_ble(
                 nonce,
                 ciphertext,
             }) => {
+                let trust = *state
+                    .trust_status
+                    .lock()
+                    .map_err(|_| "Trust status lock poisoned".to_string())?;
+                if trust == PeerTrustStatus::KeyMismatch {
+                    outcome.messages.push(
+                        "[Güvenlik: MITM (KeyMismatch) nedeniyle gelen paket engellendi]"
+                            .to_string(),
+                    );
+                    continue;
+                }
                 let key = *state
                     .session_key
                     .lock()
@@ -1632,6 +1727,7 @@ mod tests {
         assert!(check_send_allowed(&pc_ready, &trust_status).is_ok());
 
         // Reconnect in peripheral mode ("peripheral-peer") with same identity -> recognized via is_known_identity
+        *pc_ready.lock().unwrap() = false;
         *active_peer_id.lock().unwrap() = None;
         *pc_replied.lock().unwrap() = None;
         let periph_hello =
@@ -1665,6 +1761,7 @@ mod tests {
         let impostor_identity = IdentityKeyPair::generate();
         let impostor_hello =
             HandshakeHello::create(&impostor_identity, &KeyExchangePair::generate());
+        *pc_ready.lock().unwrap() = false;
         *active_peer_id.lock().unwrap() = Some("AA:BB:CC:DD:EE:FF".to_string());
         *pc_replied.lock().unwrap() = None;
         match handle_incoming_signed_handshake(
@@ -1695,5 +1792,112 @@ mod tests {
         assert!(check_send_allowed(&pc_ready, &trust_status).is_err());
 
         let _ = fs::remove_file(&trusted_path);
+    }
+
+    #[test]
+    fn duplicate_handshake_while_ready_does_not_overwrite_session_key() {
+        let pc_identity = IdentityKeyPair::generate();
+        let peer_identity = IdentityKeyPair::generate();
+        let peer_kx_1 = KeyExchangePair::generate();
+        let peer_kx_2 = KeyExchangePair::generate();
+
+        let pc_kx = Mutex::new(KeyExchangePair::generate());
+        let pc_session_key = Mutex::new([0u8; 32]);
+        let pc_ready = Mutex::new(false);
+        let pc_sas = Mutex::new(String::new());
+        let pc_tx_seq = AtomicU64::new(0);
+        let pc_replay = Mutex::new(ReplayGuard::new());
+        let pc_replied = Mutex::new(None);
+        let trusted_peers = Mutex::new(TrustedPeers::default());
+        let active_peer_id = Mutex::new(Some("11:22:33:44:55:66".to_string()));
+        let peer_id_pub = Mutex::new(None);
+        let peer_fp = Mutex::new(String::new());
+        let trust_status = Mutex::new(PeerTrustStatus::Unverified);
+        let handshake_auth = Mutex::new(false);
+
+        let hello_1 = HandshakeHello::create(&peer_identity, &peer_kx_1);
+        match handle_incoming_signed_handshake(
+            &hello_1,
+            &pc_identity,
+            &pc_kx,
+            &pc_session_key,
+            &pc_ready,
+            &pc_sas,
+            &pc_tx_seq,
+            &pc_replay,
+            &pc_replied,
+            &trusted_peers,
+            &active_peer_id,
+            &peer_id_pub,
+            &peer_fp,
+            &trust_status,
+            &handshake_auth,
+        )
+        .unwrap()
+        {
+            SignedHandshakeOutcome::Accepted {
+                reply_packet: Some(_),
+                ..
+            } => {}
+            other => panic!("Expected initial Accepted reply, got {other:?}"),
+        }
+        let original_key = *pc_session_key.lock().unwrap();
+        let original_sas = pc_sas.lock().unwrap().clone();
+        assert!(*pc_ready.lock().unwrap());
+
+        // Advance tx_seq to verify active session counters are not reset either
+        pc_tx_seq.store(5, Ordering::SeqCst);
+
+        // Second 0x04 handshake with a DIFFERENT ephemeral key while handshake_ready == true
+        let hello_2 = HandshakeHello::create(&peer_identity, &peer_kx_2);
+        match handle_incoming_signed_handshake(
+            &hello_2,
+            &pc_identity,
+            &pc_kx,
+            &pc_session_key,
+            &pc_ready,
+            &pc_sas,
+            &pc_tx_seq,
+            &pc_replay,
+            &pc_replied,
+            &trusted_peers,
+            &active_peer_id,
+            &peer_id_pub,
+            &peer_fp,
+            &trust_status,
+            &handshake_auth,
+        )
+        .unwrap()
+        {
+            SignedHandshakeOutcome::Accepted {
+                reply_packet: None, ..
+            } => {}
+            other => panic!("Expected duplicate handshake to be ignored, got {other:?}"),
+        }
+        assert_eq!(*pc_session_key.lock().unwrap(), original_key);
+        assert_eq!(*pc_sas.lock().unwrap(), original_sas);
+        assert_eq!(pc_tx_seq.load(Ordering::SeqCst), 5);
+
+        // Legacy 0x01 duplicate while handshake_ready == true must also be ignored
+        let legacy_dup = handle_incoming_handshake(
+            peer_kx_2.public_bytes(),
+            &pc_kx,
+            &pc_session_key,
+            &pc_ready,
+            &pc_sas,
+            &pc_tx_seq,
+            &pc_replay,
+            &pc_replied,
+            &peer_id_pub,
+            &peer_fp,
+            &trust_status,
+            &handshake_auth,
+        )
+        .unwrap();
+        assert!(legacy_dup.is_none());
+        assert_eq!(*pc_session_key.lock().unwrap(), original_key);
+
+        assert_eq!(bytes_hex_prefix(&[0x0a, 0xbc, 0x12, 0xff], 2), "0abc");
+        assert_eq!(bytes_hex_suffix(&[0x0a, 0xbc, 0x12, 0xff], 2), "12ff");
     }
 }

@@ -588,3 +588,95 @@ fn signed_0x04_handshake_wire_vector_and_mitm_rejection() {
         PeerTrustStatus::KeyMismatch
     );
 }
+
+#[cfg(all(target_os = "windows", any(feature = "btle", feature = "classic")))]
+#[test]
+fn windows_att_payload_from_max_pdu_clamping() {
+    use crate::windows_ble_peripheral::att_payload_from_max_pdu;
+
+    assert_eq!(att_payload_from_max_pdu(23), 20);
+    assert_eq!(att_payload_from_max_pdu(247), 244);
+    assert_eq!(att_payload_from_max_pdu(517), 244);
+    assert_eq!(att_payload_from_max_pdu(10), 20);
+}
+
+#[test]
+fn cross_language_x25519_and_0x02_aes_gcm_wire_vector() {
+    use aes_gcm::{
+        aead::{Aead, KeyInit, Payload},
+        Aes256Gcm, Key, Nonce,
+    };
+    use crate::encryption::{decrypt_message_with_aad, KeyExchangePair};
+    use crate::framing::{decode_protocol_packet, encode_encrypted_packet, DecodedPacket};
+
+    let to_hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+
+    let alice = KeyExchangePair::from_secret_bytes([0x11u8; 32]);
+    let bob = KeyExchangePair::from_secret_bytes([0x22u8; 32]);
+
+    let alice_pub = alice.public_bytes();
+    let bob_pub = bob.public_bytes();
+    let session_key = alice.derive_shared_key(&bob_pub);
+    assert_eq!(session_key, bob.derive_shared_key(&alice_pub));
+
+    let nonce_bytes = [0x33u8; 12];
+    let seq = 1u64;
+    let msg = b"Merhaba BLE 2026!";
+
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&session_key));
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg,
+                aad: &seq.to_be_bytes(),
+            },
+        )
+        .expect("encrypt fixed vector");
+
+    let wire = encode_encrypted_packet(seq, &nonce_bytes, &ct);
+    match decode_protocol_packet(&wire).expect("decode 0x02") {
+        DecodedPacket::Encrypted {
+            seq: rx_seq,
+            seq_aad,
+            nonce,
+            ciphertext,
+        } => {
+            assert_eq!(rx_seq, seq);
+            let pt = decrypt_message_with_aad(&session_key, &seq_aad, nonce, ciphertext)
+                .expect("decrypt fixed vector");
+            assert_eq!(pt, msg);
+        }
+        other => panic!("Expected Encrypted packet, got {other:?}"),
+    }
+
+    let alice_pub_hex = to_hex(&alice_pub);
+    let bob_pub_hex = to_hex(&bob_pub);
+    let session_key_hex = to_hex(&session_key);
+    let key_prefix_hex = to_hex(&session_key[..8]);
+    let wire_hex = to_hex(&wire);
+
+    println!("VECTOR alice_pub={alice_pub_hex}");
+    println!("VECTOR bob_pub={bob_pub_hex}");
+    println!("VECTOR session_key={session_key_hex}");
+    println!("VECTOR key[0..8]={key_prefix_hex}");
+    println!("VECTOR wire_0x02={wire_hex}");
+
+    assert_eq!(
+        alice_pub_hex,
+        "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13"
+    );
+    assert_eq!(
+        bob_pub_hex,
+        "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"
+    );
+    assert_eq!(
+        session_key_hex,
+        "92692f78d1b9f56a4de37fb6e8c5789460e34506275c74312ee0bde5f87b3bf8"
+    );
+    assert_eq!(key_prefix_hex, "92692f78d1b9f56a");
+    assert_eq!(
+        wire_hex,
+        "020000000000000001333333333333333333333333a247904e6adacf07d88dbe45af9442975b22b60d913f672a10e7eda5c4aab8ad54"
+    );
+}

@@ -44,6 +44,12 @@ object CryptoAndFraming {
     fun bytesToHex(bytes: ByteArray): String =
         bytes.joinToString("") { String.format(Locale.US, "%02x", it.toInt() and 0xFF) }
 
+    fun first8Hex(bytes: ByteArray): String =
+        bytesToHex(bytes.copyOfRange(0, minOf(8, bytes.size)))
+
+    fun last8Hex(bytes: ByteArray): String =
+        bytesToHex(bytes.copyOfRange(maxOf(0, bytes.size - 8), bytes.size))
+
     fun hexToBytes(hex: String): ByteArray? {
         val clean = hex.trim()
         if (clean.length % 2 != 0) return null
@@ -154,9 +160,19 @@ object CryptoAndFraming {
      * Ephemeral X25519 key pair compatible byte-for-byte with Rust `x25519-dalek`
      * and `SHA-256("bluetooth_chat_x25519_v1" || shared_secret)` key derivation.
      */
-    class X25519KeyPair {
-        private val privateKey = X25519PrivateKeyParameters(rng)
+    class X25519KeyPair private constructor(
+        private val privateKey: X25519PrivateKeyParameters
+    ) {
+        constructor() : this(X25519PrivateKeyParameters(rng))
+
         val publicBytes: ByteArray = privateKey.generatePublicKey().encoded
+
+        companion object {
+            fun fromSecretBytes(secretBytes: ByteArray): X25519KeyPair {
+                require(secretBytes.size == 32) { "X25519 gizli anahtarı 32 byte olmalıdır." }
+                return X25519KeyPair(X25519PrivateKeyParameters(secretBytes, 0))
+            }
+        }
 
         fun deriveSharedAesKey(peerPublicBytes: ByteArray): ByteArray {
             require(peerPublicBytes.size == 32) { "X25519 açık anahtarı 32 byte olmalıdır." }

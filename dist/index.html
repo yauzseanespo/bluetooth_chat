@@ -316,10 +316,12 @@
       const hasPeer = Boolean(selectedDevice || isAdvertising);
       const mitmBlocked = isHandshakeReady && currentTrustStatus === "KeyMismatch";
       const waitingHandshake = encryptModeEl.checked && !isHandshakeReady;
-      sendBtn.disabled = !hasPeer || mitmBlocked;
-      fileBtn.disabled = !hasPeer || waitingHandshake || mitmBlocked;
+      sendBtn.disabled = !hasPeer || waitingHandshake || mitmBlocked;
+      fileBtn.disabled = !hasPeer || !encryptModeEl.checked || waitingHandshake || mitmBlocked;
       if (mitmBlocked) {
         fileBtn.title = "MITM uyarısı: gönderim engellendi";
+      } else if (!encryptModeEl.checked) {
+        fileBtn.title = "Dosya gönderimi yalnızca AES-256-GCM şifreli modda aktiftir";
       } else if (hasPeer && waitingHandshake) {
         fileBtn.title = "X25519 el sıkışması tamamlandığında dosya gönderilebilir";
       } else {
@@ -650,14 +652,17 @@
       e.preventDefault();
       const text = msgInput.value.trim();
       if (!text || (!selectedDevice && !isAdvertising)) return;
-      msgInput.value = "";
       try {
-        await invoke("send_message", {
+        const dbg = await invoke("send_message", {
           message: text,
           encrypted: encryptModeEl.checked,
           useMock: mockModeEl.checked
         });
+        msgInput.value = "";
         addMsg(text, "sent");
+        if (typeof dbg === "string" && dbg.length > 0) {
+          addMsg(dbg, "sys");
+        }
       } catch (err) {
         addMsg(`Gönderme hatası: ${err}`, "sys");
       }
@@ -703,7 +708,11 @@
       const files = batch && Array.isArray(batch.files) ? batch.files : [];
       let count = 0;
       for (const msg of msgs) {
-        addMsg(msg, "recv");
+        const bubbleType =
+          typeof msg === "string" && (msg.startsWith("[DBG-") || msg.startsWith("[Güvenlik:"))
+            ? "sys"
+            : "recv";
+        addMsg(msg, bubbleType);
         count++;
       }
       for (const f of files) {

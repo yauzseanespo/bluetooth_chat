@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.LocalTime
@@ -63,7 +64,18 @@ object BleSessionManager {
     val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     private const val DEFAULT_MTU_PACKET_SIZE = 20
     private const val REQUESTED_BLE_MTU = 512
+    private const val LOG_TAG = "BtChatCrypto"
     private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
+
+    private enum class ConnectionPhase {
+        IDLE,
+        CONNECTING,
+        MTU_REQUESTING,
+        DISCOVERING_SERVICES,
+        ENABLING_NOTIFICATIONS,
+        HANDSHAKE_SENT,
+        HANDSHAKE_COMPLETE
+    }
 
     private lateinit var appContext: Context
     @Volatile
@@ -71,6 +83,11 @@ object BleSessionManager {
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var listener: Listener? = null
+
+    private val stateLock = Any()
+    @Volatile
+    private var phase: ConnectionPhase = ConnectionPhase.IDLE
+    private var mtuFallbackRunnable: Runnable? = null
 
     private var gatt: BluetoothGatt? = null
     private var rxChar: BluetoothGattCharacteristic? = null
@@ -260,8 +277,17 @@ object BleSessionManager {
         }
     }
 
+    private fun cancelMtuFallbackLocked() {
+        mtuFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        mtuFallbackRunnable = null
+    }
+
     @SuppressLint("MissingPermission")
     fun disconnect(silent: Boolean) {
+        synchronized(stateLock) {
+            cancelMtuFallbackLocked()
+            phase = ConnectionPhase.IDLE
+        }
         resetWriteQueueAndProgress()
         assembler.reset()
         txSeq.set(0L)
@@ -429,6 +455,19 @@ object BleSessionManager {
     }
 
     private fun sendAutomaticHandshake() {
+        val allowed = synchronized(stateLock) {
+            if (phase == ConnectionPhase.HANDSHAKE_SENT ||
+                phase == ConnectionPhase.HANDSHAKE_COMPLETE ||
+                sessionKey != null
+            ) {
+                false
+            } else {
+                phase = ConnectionPhase.HANDSHAKE_SENT
+                true
+            }
+        }
+        if (!allowed) return
+
         val kx = CryptoAndFraming.X25519KeyPair()
         localKx = kx
         sessionKey = null
@@ -492,6 +531,16 @@ object BleSessionManager {
                     return
                 }
 
+                val alreadyActive = synchronized(stateLock) {
+                    phase == ConnectionPhase.HANDSHAKE_COMPLETE && sessionKey != null
+                }
+                if (alreadyActive) {
+                    val msg = "[DBG-HS] Tekrarlanan el sıkışma paketi yoksayıldı (oturum zaten aktif)."
+                    Log.d(LOG_TAG, msg)
+                    appendBubble(BubbleType.SYS, msg, persist = false)
+                    return
+                }
+
                 val kx = localKx ?: CryptoAndFraming.X25519KeyPair().also { localKx = it }
                 try {
                     val key = kx.deriveSharedAesKey(hello.ephemeralX25519Pub)
@@ -504,14 +553,27 @@ object BleSessionManager {
                     val trust = trustedPeers.check(peerAddr, hello.identityPub)
                     val peerFp = CryptoAndFraming.identityFingerprint(hello.identityPub)
 
-                    txSeq.set(0L)
-                    replayGuard.reset()
-                    sessionKey = key
-                    pendingPeerIdentityPub = hello.identityPub
-                    lastSasCode = sas
-                    trustStatus = trust
-                    isMitmBlocked = (trust == PeerTrustStatus.KEY_MISMATCH)
-                    peerFingerprint = "Karşı Parmak İzi: $peerFp"
+                    val accepted = synchronized(stateLock) {
+                        if (phase == ConnectionPhase.HANDSHAKE_COMPLETE && sessionKey != null) {
+                            false
+                        } else {
+                            txSeq.set(0L)
+                            replayGuard.reset()
+                            sessionKey = key
+                            pendingPeerIdentityPub = hello.identityPub
+                            lastSasCode = sas
+                            trustStatus = trust
+                            isMitmBlocked = (trust == PeerTrustStatus.KEY_MISMATCH)
+                            peerFingerprint = "Karşı Parmak İzi: $peerFp"
+                            phase = ConnectionPhase.HANDSHAKE_COMPLETE
+                            true
+                        }
+                    }
+                    if (!accepted) return
+
+                    val dbgKey = "[DBG-KEY] AES-256 key[0..8]=${CryptoAndFraming.first8Hex(key)} (proto=0x04, mtu=${negotiatedPacketSize}B)"
+                    Log.d(LOG_TAG, dbgKey)
+                    appendBubble(BubbleType.SYS, dbgKey, persist = false)
 
                     when (trust) {
                         PeerTrustStatus.TRUSTED -> {
@@ -574,19 +636,40 @@ object BleSessionManager {
                     )
                     return
                 }
+                val alreadyActive = synchronized(stateLock) {
+                    phase == ConnectionPhase.HANDSHAKE_COMPLETE && sessionKey != null
+                }
+                if (alreadyActive) {
+                    val msg = "[DBG-HS] Tekrarlanan el sıkışma paketi yoksayıldı (oturum zaten aktif)."
+                    Log.d(LOG_TAG, msg)
+                    appendBubble(BubbleType.SYS, msg, persist = false)
+                    return
+                }
                 val pcPubKey = full.copyOfRange(1, 33)
                 val kx = localKx ?: CryptoAndFraming.X25519KeyPair().also { localKx = it }
                 try {
                     val key = kx.deriveSharedAesKey(pcPubKey)
                     val sas = CryptoAndFraming.computeSasCode(kx.publicBytes, pcPubKey, key)
-                    txSeq.set(0L)
-                    replayGuard.reset()
-                    sessionKey = key
-                    pendingPeerIdentityPub = null
-                    lastSasCode = sas
-                    trustStatus = PeerTrustStatus.UNVERIFIED
-                    isMitmBlocked = false
-                    peerFingerprint = "Karşı Parmak İzi: İmzasız (0x01)"
+                    val accepted = synchronized(stateLock) {
+                        if (phase == ConnectionPhase.HANDSHAKE_COMPLETE && sessionKey != null) {
+                            false
+                        } else {
+                            txSeq.set(0L)
+                            replayGuard.reset()
+                            sessionKey = key
+                            pendingPeerIdentityPub = null
+                            lastSasCode = sas
+                            trustStatus = PeerTrustStatus.UNVERIFIED
+                            isMitmBlocked = false
+                            peerFingerprint = "Karşı Parmak İzi: İmzasız (0x01)"
+                            phase = ConnectionPhase.HANDSHAKE_COMPLETE
+                            true
+                        }
+                    }
+                    if (!accepted) return
+                    val dbgKey = "[DBG-KEY] AES-256 key[0..8]=${CryptoAndFraming.first8Hex(key)} (proto=0x01, mtu=${negotiatedPacketSize}B)"
+                    Log.d(LOG_TAG, dbgKey)
+                    appendBubble(BubbleType.SYS, dbgKey, persist = false)
                     securityStatusText = "⚠️ İmzasız 0x01 El Sıkışma | SAS: $sas"
                     securityStatusColorHex = "#F59E0B"
                     approveBtnVisible = false
@@ -611,6 +694,14 @@ object BleSessionManager {
             }
 
             CryptoAndFraming.PACKET_TYPE_ENCRYPTED_MSG -> {
+                if (isMitmBlocked) {
+                    appendBubble(
+                        BubbleType.SYS,
+                        "[Güvenlik: MITM (KeyMismatch) nedeniyle gelen mesaj engellendi]",
+                        persist = false
+                    )
+                    return
+                }
                 val key = sessionKey
                 if (key == null) {
                     appendBubble(
@@ -620,6 +711,9 @@ object BleSessionManager {
                     )
                     return
                 }
+                val dbgRx = "[DBG-RX] recv_len=${full.size} first8=${CryptoAndFraming.first8Hex(full)} last8=${CryptoAndFraming.last8Hex(full)}"
+                Log.d(LOG_TAG, dbgRx)
+                appendBubble(BubbleType.SYS, dbgRx, persist = false)
                 val encPayload = full.copyOfRange(1, full.size)
                 try {
                     val plain = String(
@@ -635,6 +729,14 @@ object BleSessionManager {
             }
 
             CryptoAndFraming.PACKET_TYPE_ENCRYPTED_FILE -> {
+                if (isMitmBlocked) {
+                    appendBubble(
+                        BubbleType.SYS,
+                        "[Güvenlik: MITM (KeyMismatch) nedeniyle gelen dosya engellendi]",
+                        persist = false
+                    )
+                    return
+                }
                 val key = sessionKey
                 if (key == null) {
                     appendBubble(
@@ -716,16 +818,76 @@ object BleSessionManager {
             gatt?.close()
         } catch (_: Exception) {
         }
+        gatt = null
+        synchronized(stateLock) {
+            cancelMtuFallbackLocked()
+            phase = ConnectionPhase.CONNECTING
+        }
         gatt = device.connectGatt(appContext, false, object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                if (gatt !== g) return
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    val shouldRequestMtu = synchronized(stateLock) {
+                        if (phase != ConnectionPhase.CONNECTING) {
+                            false
+                        } else {
+                            phase = ConnectionPhase.MTU_REQUESTING
+                            true
+                        }
+                    }
+                    if (!shouldRequestMtu) return
+
                     statusText = "Bağlı (${device.address}), MTU ve servisler hazırlanıyor..."
                     disconnectEnabled = true
                     notifyUiState()
-                    if (!g.requestMtu(REQUESTED_BLE_MTU)) {
-                        g.discoverServices()
+
+                    val fallback = Runnable {
+                        val shouldDiscover = synchronized(stateLock) {
+                            if (gatt === g && phase == ConnectionPhase.MTU_REQUESTING) {
+                                phase = ConnectionPhase.DISCOVERING_SERVICES
+                                mtuFallbackRunnable = null
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (shouldDiscover) {
+                            Log.d(LOG_TAG, "[DBG-MTU] MTU 2s fallback; starting discoverServices()")
+                            g.discoverServices()
+                        }
+                    }
+                    synchronized(stateLock) {
+                        cancelMtuFallbackLocked()
+                        if (gatt === g && phase == ConnectionPhase.MTU_REQUESTING) {
+                            mtuFallbackRunnable = fallback
+                            mainHandler.postDelayed(fallback, 2_000L)
+                        }
+                    }
+
+                    val requested = try {
+                        g.requestMtu(REQUESTED_BLE_MTU)
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!requested) {
+                        val shouldDiscoverNow = synchronized(stateLock) {
+                            cancelMtuFallbackLocked()
+                            if (gatt === g && phase == ConnectionPhase.MTU_REQUESTING) {
+                                phase = ConnectionPhase.DISCOVERING_SERVICES
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (shouldDiscoverNow) {
+                            g.discoverServices()
+                        }
                     }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    synchronized(stateLock) {
+                        cancelMtuFallbackLocked()
+                        phase = ConnectionPhase.IDLE
+                    }
                     resetWriteQueueAndProgress()
                     assembler.reset()
                     txSeq.set(0L)
@@ -758,15 +920,39 @@ object BleSessionManager {
             }
 
             override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+                if (gatt !== g) return
                 negotiatedPacketSize = if (status == BluetoothGatt.GATT_SUCCESS) {
                     (mtu - 3).coerceIn(DEFAULT_MTU_PACKET_SIZE, 244)
                 } else {
                     DEFAULT_MTU_PACKET_SIZE
                 }
-                g.discoverServices()
+                val shouldDiscover = synchronized(stateLock) {
+                    cancelMtuFallbackLocked()
+                    if (phase == ConnectionPhase.MTU_REQUESTING) {
+                        phase = ConnectionPhase.DISCOVERING_SERVICES
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldDiscover) {
+                    g.discoverServices()
+                }
             }
 
             override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+                if (gatt !== g) return
+                val shouldProceed = synchronized(stateLock) {
+                    if (phase != ConnectionPhase.DISCOVERING_SERVICES) {
+                        false
+                    } else if (status == BluetoothGatt.GATT_SUCCESS) {
+                        phase = ConnectionPhase.ENABLING_NOTIFICATIONS
+                        true
+                    } else {
+                        true
+                    }
+                }
+                if (!shouldProceed) return
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     statusText = "GATT servis keşfi başarısız (status=$status)"
                     notifyUiState()
@@ -825,7 +1011,12 @@ object BleSessionManager {
                 descriptor: BluetoothGattDescriptor,
                 status: Int
             ) {
+                if (gatt !== g) return
                 if (descriptor.uuid == CCCD_UUID) {
+                    val shouldHandshake = synchronized(stateLock) {
+                        phase == ConnectionPhase.ENABLING_NOTIFICATIONS
+                    }
+                    if (!shouldHandshake) return
                     if (status != BluetoothGatt.GATT_SUCCESS) {
                         appendBubble(
                             BubbleType.SYS,
@@ -842,6 +1033,7 @@ object BleSessionManager {
                 characteristic: BluetoothGattCharacteristic,
                 status: Int
             ) {
+                if (gatt !== g) return
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     resetWriteQueueAndProgress()
                     appendBubble(
@@ -860,11 +1052,13 @@ object BleSessionManager {
                 ch: BluetoothGattCharacteristic,
                 value: ByteArray
             ) {
+                if (gatt !== g) return
                 handleIncomingChunk(value)
             }
 
             @Deprecated("Deprecated in API 33")
             override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
+                if (gatt !== g) return
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                     @Suppress("DEPRECATION")
                     val chunk = ch.value ?: return
@@ -887,17 +1081,22 @@ object BleSessionManager {
         if (rxChar == null || gatt == null || text.isEmpty()) return false
 
         return try {
+            val seq = if (encryptEnabled) txSeq.incrementAndGet() else 0L
             val payload = if (encryptEnabled) {
                 val key = sessionKey
                     ?: throw IllegalStateException("X25519 el sıkışması henüz tamamlanmadı.")
                 CryptoAndFraming.encodeEncryptedPacket(
                     key,
-                    txSeq.incrementAndGet(),
+                    seq,
                     text.toByteArray(Charsets.UTF_8)
                 )
             } else {
                 text.toByteArray(Charsets.UTF_8)
             }
+
+            val dbgTx = "[DBG-TX] sent_len=${payload.size} first8=${CryptoAndFraming.first8Hex(payload)} last8=${CryptoAndFraming.last8Hex(payload)} seq=$seq mtu=$negotiatedPacketSize"
+            Log.d(LOG_TAG, dbgTx)
+            appendBubble(BubbleType.SYS, dbgTx, persist = false)
 
             val frames = CryptoAndFraming.chunkMessage(payload, negotiatedPacketSize)
             enqueueFrames(frames)
