@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use aes_gcm::{
-    aead::{Aead, AeadCore, KeyInit, OsRng},
+    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
     Aes256Gcm, Key, Nonce,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -228,6 +228,10 @@ impl TrustedPeers {
     pub fn approve(&mut self, address: String, peer_identity: [u8; 32]) {
         self.peers.insert(address, peer_identity);
     }
+
+    pub fn is_known_identity(&self, peer_identity: &[u8; 32]) -> bool {
+        self.peers.values().any(|k| k == peer_identity)
+    }
 }
 
 /// Generate a cryptographically secure random 256-bit (32-byte) AES-GCM key.
@@ -256,4 +260,89 @@ pub fn decrypt_message(key: &[u8; 32], nonce: &[u8], ciphertext: &[u8]) -> Resul
     cipher
         .decrypt(nonce, ciphertext)
         .map_err(|e| format!("AES-GCM decryption failed: {e}"))
+}
+
+/// Encrypt `plaintext` with AES-256-GCM binding `aad` (e.g. monotonic sequence number) to the tag.
+pub fn encrypt_message_with_aad(
+    key: &[u8; 32],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let ciphertext = cipher
+        .encrypt(&nonce, Payload { msg: plaintext, aad })
+        .map_err(|e| format!("AES-GCM encryption failed: {e}"))?;
+    Ok((nonce.to_vec(), ciphertext))
+}
+
+/// Decrypt `ciphertext` with AES-256-GCM verifying both the authentication tag and `aad`.
+pub fn decrypt_message_with_aad(
+    key: &[u8; 32],
+    aad: &[u8],
+    nonce: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
+    if nonce.len() != 12 {
+        return Err(format!("Invalid nonce length: expected 12 bytes, got {}", nonce.len()));
+    }
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let nonce = Nonce::from_slice(nonce);
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|e| format!("AES-GCM decryption failed: {e}"))
+}
+
+/// 64-packet sliding-window anti-replay guard (RFC 6479 / WireGuard style).
+/// Sequence numbers start at `1`; `0` is always rejected.
+/// Call `accept(seq)` **only after** AEAD authentication succeeds so forged packets cannot advance the window.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ReplayGuard {
+    highest_seq: u64,
+    window_bitmap: u64,
+}
+
+impl ReplayGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.highest_seq = 0;
+        self.window_bitmap = 0;
+    }
+
+    /// Returns `true` and records `seq` if it is fresh and within the 64-packet window.
+    pub fn accept(&mut self, seq: u64) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        if seq > self.highest_seq {
+            let shift = seq - self.highest_seq;
+            self.window_bitmap = if shift >= 64 {
+                1
+            } else {
+                (self.window_bitmap << shift) | 1
+            };
+            self.highest_seq = seq;
+            true
+        } else {
+            let diff = self.highest_seq - seq;
+            if diff >= 64 {
+                return false;
+            }
+            let mask = 1u64 << diff;
+            if (self.window_bitmap & mask) != 0 {
+                return false;
+            }
+            self.window_bitmap |= mask;
+            true
+        }
+    }
 }

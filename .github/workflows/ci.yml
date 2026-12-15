@@ -28,6 +28,8 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: actions/cache@v4
@@ -41,12 +43,15 @@ jobs:
       - name: Run cargo check
         run: cargo check --workspace
 
+      - name: Run cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Run cargo test
         run: cargo test --workspace
 
       - name: Build Windows Desktop Release (.exe)
         if: matrix.os == 'windows-latest'
-        run: cargo build --release -p desktop
+        run: cargo build --release -p desktop --features custom-protocol
 
       - name: Upload Windows Desktop (.exe) artifact
         if: matrix.os == 'windows-latest'
@@ -71,6 +76,10 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+
+      - name: Run Android Unit Tests
+        working-directory: android
+        run: gradle testDebugUnitTest
 
       - name: Build Debug APK
         working-directory: android

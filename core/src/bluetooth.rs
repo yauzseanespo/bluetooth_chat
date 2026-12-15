@@ -14,6 +14,18 @@ pub struct BluetoothDevice {
 pub trait BluetoothAdapter {
     async fn discover(&self) -> Vec<BluetoothDevice>;
     async fn connect(&self, device: &BluetoothDevice) -> Result<(), String>;
+    /// Disconnects from the active device and releases adapter resources.
+    async fn disconnect(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Returns the negotiated ATT MTU for this connection (default 20 bytes).
+    fn negotiated_mtu(&self) -> usize {
+        20
+    }
+    /// Returns whether the adapter currently has an active connection.
+    fn is_connected(&self) -> bool {
+        true
+    }
     /// Sends a single BLE packet (one GATT write).
     async fn send(&self, data: &[u8]) -> Result<(), String>;
     /// Drains all received BLE packets, preserving per-packet boundaries.
@@ -49,6 +61,11 @@ impl BluetoothAdapter for MockAdapter {
     }
 
     async fn connect(&self, _device: &BluetoothDevice) -> Result<(), String> {
+        self.buffer.lock().unwrap().clear();
+        Ok(())
+    }
+
+    async fn disconnect(&self) -> Result<(), String> {
         self.buffer.lock().unwrap().clear();
         Ok(())
     }

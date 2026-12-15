@@ -2,62 +2,69 @@ package com.bluetooth.chat
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.bluetooth.*
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import java.util.UUID
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
 
     companion object {
-        val CHAT_SERVICE_UUID: UUID = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
-        val CHAT_RX_CHAR_UUID: UUID = UUID.fromString("6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
-        val CHAT_TX_CHAR_UUID: UUID = UUID.fromString("6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
-        val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         private const val SCAN_DURATION_MS = 10_000L
     }
 
     private var bluetoothAdapter: BluetoothAdapter? = null
-    private var gatt: BluetoothGatt? = null
-    private var rxChar: BluetoothGattCharacteristic? = null
-    private var txChar: BluetoothGattCharacteristic? = null
-
-    private var localKx: CryptoAndFraming.X25519KeyPair? = null
-    @Volatile
-    private var sessionKey: ByteArray? = null
-
     private val discoveredDevices = linkedMapOf<String, Boolean>() // address -> isChatPc
     private val deviceButtons = mutableMapOf<String, Button>()
-    private val assembler = FrameAssembler()
     private val mainHandler = Handler(Looper.getMainLooper())
-
-    private val writeLock = Any()
-    private val writeQueue = ArrayDeque<ByteArray>()
-    private var isWriting = false
+    private var activeScanCallback: ScanCallback? = null
+    private var suppressSwitchListener = false
 
     private lateinit var statusText: TextView
+    private lateinit var localFingerprintText: TextView
+    private lateinit var peerFingerprintText: TextView
     private lateinit var securityStatusText: TextView
+    private lateinit var approveBtn: Button
     private lateinit var encryptSwitch: CheckBox
     private lateinit var deviceListLayout: LinearLayout
-    private lateinit var logView: TextView
+    private lateinit var chatContainer: LinearLayout
+    private lateinit var logScroll: ScrollView
+    private lateinit var transferProgressText: TextView
+    private lateinit var transferProgressBar: ProgressBar
     private lateinit var msgInput: EditText
+    private lateinit var fileBtn: Button
     private lateinit var sendBtn: Button
     private lateinit var scanBtn: Button
+    private lateinit var disconnectBtn: Button
+    private lateinit var clearHistoryBtn: Button
+
+    private val filePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            BleSessionManager.sendFileUri(uri)
+        }
+    }
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -65,7 +72,7 @@ class MainActivity : AppCompatActivity() {
         if (grants.values.all { it }) {
             startBleScan()
         } else {
-            appendLog("Sistem: Bluetooth izinleri verilmedi.")
+            BleSessionManager.appendSystemMessage("Sistem: Bluetooth izinleri verilmedi.")
         }
     }
 
@@ -75,7 +82,18 @@ class MainActivity : AppCompatActivity() {
         val manager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         bluetoothAdapter = manager.adapter
 
+        BleSessionManager.init(this)
         buildUi()
+        BleSessionManager.attachListener(this)
+    }
+
+    override fun onDestroy() {
+        stopActiveScan()
+        BleSessionManager.detachListener(this)
+        if (isFinishing && !isChangingConfigurations) {
+            BleSessionManager.disconnect(silent = true)
+        }
+        super.onDestroy()
     }
 
     private fun buildUi() {
@@ -95,51 +113,107 @@ class MainActivity : AppCompatActivity() {
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
         }
+        localFingerprintText = TextView(this).apply {
+            text = "🔑 Kimlik Parmak İzi: -"
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+        }
+        peerFingerprintText = TextView(this).apply {
+            text = "Karşı Parmak İzi: -"
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+        }
         securityStatusText = TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             text = "⏳ Otomatik X25519 el sıkışması bekleniyor"
             textSize = 13f
             setPadding(0, 8, 0, 8)
             setTextColor(Color.parseColor("#F59E0B"))
+        }
+        approveBtn = Button(this).apply {
+            text = "SAS Onayla"
+            visibility = View.GONE
+            setOnClickListener { BleSessionManager.approveCurrentPeer() }
+        }
+        val securityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(securityStatusText)
+            addView(approveBtn)
         }
         encryptSwitch = CheckBox(this).apply {
             text = "Otomatik X25519 + AES-256-GCM Şifreleme"
             isChecked = true
             setTextColor(Color.WHITE)
             setOnCheckedChangeListener { _, checked ->
-                if (!checked && rxChar != null) {
-                    sendBtn.isEnabled = true
-                } else if (checked && sessionKey == null) {
-                    sendBtn.isEnabled = false
+                if (!suppressSwitchListener) {
+                    BleSessionManager.setEncryptEnabled(checked)
                 }
             }
         }
+        val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         scanBtn = Button(this).apply {
-            text = "BLE Cihazlarını Tara (10s)"
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            text = "BLE Tara (10s)"
             setOnClickListener { ensurePermissionsAndScan() }
         }
+        disconnectBtn = Button(this).apply {
+            text = "Kes"
+            isEnabled = false
+            setOnClickListener { BleSessionManager.disconnect(silent = false) }
+        }
+        clearHistoryBtn = Button(this).apply {
+            text = "Geçmişi Sil"
+            setOnClickListener { BleSessionManager.clearHistory() }
+        }
+        actionRow.addView(scanBtn)
+        actionRow.addView(disconnectBtn)
+        actionRow.addView(clearHistoryBtn)
+
         deviceListLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         val deviceScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 300
+                ViewGroup.LayoutParams.MATCH_PARENT, 240
             )
             addView(deviceListLayout)
         }
 
-        logView = TextView(this).apply {
-            text = "Hazır. PC'de 'Yayın Başlat (Peripheral)' butonuna basın ve taramayı başlatın.\n"
-            setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 14f
+        chatContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(8, 12, 8, 12)
         }
-        val logScroll = ScrollView(this).apply {
+        logScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
             )
-            addView(logView)
+            addView(chatContainer)
+        }
+
+        transferProgressText = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#93C5FD"))
+            setPadding(0, 6, 0, 2)
+            visibility = View.GONE
+        }
+        transferProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = 6
+            }
+            max = 100
+            progress = 0
+            visibility = View.GONE
         }
 
         val inputRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fileBtn = Button(this).apply {
+            text = "📎"
+            isEnabled = false
+            setOnClickListener { filePickerLauncher.launch(arrayOf("*/*")) }
+        }
         msgInput = EditText(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             hint = "Mesaj yazın..."
@@ -149,20 +223,155 @@ class MainActivity : AppCompatActivity() {
         sendBtn = Button(this).apply {
             text = "Gönder"
             isEnabled = false
-            setOnClickListener { sendCurrentMessage() }
+            setOnClickListener {
+                if (BleSessionManager.sendMessage(msgInput.text.toString())) {
+                    msgInput.setText("")
+                }
+            }
         }
+        inputRow.addView(fileBtn)
         inputRow.addView(msgInput)
         inputRow.addView(sendBtn)
 
         root.addView(title)
         root.addView(statusText)
-        root.addView(securityStatusText)
+        root.addView(localFingerprintText)
+        root.addView(peerFingerprintText)
+        root.addView(securityRow)
         root.addView(encryptSwitch)
-        root.addView(scanBtn)
+        root.addView(actionRow)
         root.addView(deviceScroll)
         root.addView(logScroll)
+        root.addView(transferProgressText)
+        root.addView(transferProgressBar)
         root.addView(inputRow)
         setContentView(root)
+    }
+
+    override fun onUiStateChanged(state: UiStateSnapshot) {
+        statusText.text = state.statusText
+        localFingerprintText.text = state.localFingerprint
+        peerFingerprintText.text = state.peerFingerprint
+        securityStatusText.text = state.securityStatusText
+        securityStatusText.setTextColor(Color.parseColor(state.securityStatusColorHex))
+        approveBtn.text = state.approveBtnText
+        approveBtn.visibility = if (state.approveBtnVisible) View.VISIBLE else View.GONE
+        suppressSwitchListener = true
+        encryptSwitch.isChecked = state.encryptChecked
+        suppressSwitchListener = false
+        sendBtn.isEnabled = state.sendEnabled
+        fileBtn.isEnabled = state.fileEnabled
+        disconnectBtn.isEnabled = state.disconnectEnabled
+    }
+
+    override fun onChatItemAdded(item: ChatBubbleItem) {
+        addChatBubble(item)
+    }
+
+    override fun onChatCleared() {
+        chatContainer.removeAllViews()
+    }
+
+    override fun onTransferProgress(percent: Int, label: String?) {
+        if (label.isNullOrBlank()) {
+            transferProgressBar.visibility = View.GONE
+            transferProgressText.visibility = View.GONE
+            transferProgressBar.progress = 0
+        } else {
+            val clamped = percent.coerceIn(0, 100)
+            transferProgressText.text = "📤 $label gönderiliyor (%$clamped)"
+            transferProgressText.visibility = View.VISIBLE
+            transferProgressBar.progress = clamped
+            transferProgressBar.visibility = View.VISIBLE
+        }
+    }
+
+    private fun addChatBubble(item: ChatBubbleItem) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = 10
+            }
+            gravity = when (item.type) {
+                BubbleType.SENT -> Gravity.END
+                BubbleType.RECV -> Gravity.START
+                BubbleType.SYS -> Gravity.CENTER_HORIZONTAL
+            }
+        }
+
+        val bubbleBg = GradientDrawable().apply {
+            cornerRadius = 18f
+            setColor(
+                when (item.type) {
+                    BubbleType.SENT -> Color.parseColor("#2563EB")
+                    BubbleType.RECV -> Color.parseColor("#1E293B")
+                    BubbleType.SYS -> Color.parseColor("#162032")
+                }
+            )
+        }
+
+        val bubbleBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = bubbleBg
+            setPadding(22, 14, 22, 14)
+        }
+
+        val maxBubbleTextWidth = (resources.displayMetrics.widthPixels * 0.78).toInt()
+        val msgView = TextView(this).apply {
+            maxWidth = maxBubbleTextWidth
+            if (item.type == BubbleType.SYS) {
+                text = if (item.timeStr.isNotBlank()) "[${item.timeStr}] ${item.text}" else item.text
+                textSize = 12f
+                setTextColor(Color.parseColor("#94A3B8"))
+                gravity = Gravity.CENTER
+            } else {
+                text = item.text
+                textSize = 14f
+                setTextColor(
+                    if (item.type == BubbleType.SENT) Color.WHITE else Color.parseColor("#E2E8F0")
+                )
+            }
+        }
+        bubbleBox.addView(msgView)
+
+        val imgPath = item.imagePath
+        if (imgPath != null) {
+            val bmp = BitmapFactory.decodeFile(imgPath)
+            if (bmp != null) {
+                val imgView = ImageView(this).apply {
+                    setImageBitmap(bmp)
+                    adjustViewBounds = true
+                    maxWidth = 600
+                    maxHeight = 480
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        topMargin = 10
+                    }
+                }
+                bubbleBox.addView(imgView)
+            }
+        }
+
+        if (item.type != BubbleType.SYS && item.timeStr.isNotBlank()) {
+            val timeView = TextView(this).apply {
+                text = item.timeStr
+                textSize = 10f
+                setTextColor(Color.parseColor("#CBD5E1"))
+                gravity = Gravity.END
+                setPadding(0, 4, 0, 0)
+            }
+            bubbleBox.addView(timeView)
+        }
+
+        row.addView(bubbleBox)
+        chatContainer.addView(row)
+        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
     private fun requiredPermissions(): Array<String> {
@@ -188,7 +397,7 @@ class MainActivity : AppCompatActivity() {
     private fun startBleScan() {
         val scanner = bluetoothAdapter?.bluetoothLeScanner
         if (scanner == null) {
-            appendLog("Hata: Bluetooth kapalı veya desteklenmiyor.")
+            BleSessionManager.appendSystemMessage("Hata: Bluetooth kapalı veya desteklenmiyor.")
             return
         }
         discoveredDevices.clear()
@@ -197,7 +406,7 @@ class MainActivity : AppCompatActivity() {
         scanBtn.isEnabled = false
         scanBtn.text = "Taranıyor (10s)..."
 
-        val chatParcelUuid = ParcelUuid(CHAT_SERVICE_UUID)
+        val chatParcelUuid = ParcelUuid(BleSessionManager.CHAT_SERVICE_UUID)
         val chatServiceFilter = ScanFilter.Builder()
             .setServiceUuid(chatParcelUuid)
             .build()
@@ -250,8 +459,8 @@ class MainActivity : AppCompatActivity() {
                             } catch (_: Exception) {
                             }
                             scanBtn.isEnabled = true
-                            scanBtn.text = "BLE Cihazlarını Tara (10s)"
-                            connectToDevice(dev)
+                            scanBtn.text = "BLE Tara (10s)"
+                            BleSessionManager.connectToDevice(dev)
                         }
                     }
                     deviceButtons[addr] = btn
@@ -272,313 +481,19 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
             }
             scanBtn.isEnabled = true
-            scanBtn.text = "BLE Cihazlarını Tara (10s)"
+            scanBtn.text = "BLE Tara (10s)"
         }, SCAN_DURATION_MS)
     }
 
-    private var activeScanCallback: ScanCallback? = null
-
-    private fun resetWriteQueue() {
-        synchronized(writeLock) {
-            writeQueue.clear()
-            isWriting = false
-        }
-    }
-
     @SuppressLint("MissingPermission")
-    private fun writeGattCharacteristicCompat(
-        g: BluetoothGatt,
-        ch: BluetoothGattCharacteristic,
-        data: ByteArray
-    ): Boolean {
-        val writeType = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
-            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        } else {
-            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        }
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeCharacteristic(ch, data, writeType) == BluetoothStatusCodes.SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            run {
-                ch.writeType = writeType
-                ch.value = data
-                g.writeCharacteristic(ch)
+    private fun stopActiveScan() {
+        val scanner = bluetoothAdapter?.bluetoothLeScanner
+        activeScanCallback?.let { cb ->
+            try {
+                scanner?.stopScan(cb)
+            } catch (_: Exception) {
             }
         }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun writeGattDescriptorCompat(
-        g: BluetoothGatt,
-        desc: BluetoothGattDescriptor,
-        value: ByteArray
-    ): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeDescriptor(desc, value) == BluetoothStatusCodes.SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            run {
-                desc.value = value
-                g.writeDescriptor(desc)
-            }
-        }
-    }
-
-    private fun enqueueFrames(frames: List<ByteArray>) {
-        val g = gatt ?: return
-        val target = rxChar ?: return
-        var firstPacket: ByteArray? = null
-        synchronized(writeLock) {
-            for (frame in frames) {
-                writeQueue.addLast(frame)
-            }
-            if (!isWriting && writeQueue.isNotEmpty()) {
-                isWriting = true
-                firstPacket = writeQueue.removeFirst()
-            }
-        }
-        firstPacket?.let { pkt ->
-            if (!writeGattCharacteristicCompat(g, target, pkt)) {
-                resetWriteQueue()
-                mainHandler.post { appendLog("Gönderme hatası: GATT yazma başlatılamadı.") }
-            }
-        }
-    }
-
-    private fun drainNextQueuedPacket(g: BluetoothGatt, target: BluetoothGattCharacteristic) {
-        val nextPacket: ByteArray? = synchronized(writeLock) {
-            if (writeQueue.isNotEmpty()) {
-                writeQueue.removeFirst()
-            } else {
-                isWriting = false
-                null
-            }
-        }
-        nextPacket?.let { pkt ->
-            if (!writeGattCharacteristicCompat(g, target, pkt)) {
-                resetWriteQueue()
-                mainHandler.post { appendLog("Gönderme hatası: Sıradaki GATT paketi yazılamadı.") }
-            }
-        }
-    }
-
-    private fun sendAutomaticHandshake() {
-        val kx = CryptoAndFraming.X25519KeyPair()
-        localKx = kx
-        sessionKey = null
-        val hsPacket = CryptoAndFraming.encodeHandshakePacket(kx.publicBytes)
-        val frames = CryptoAndFraming.chunkMessage(hsPacket, 20)
-        mainHandler.post {
-            securityStatusText.text = "🔑 X25519 açık anahtar gönderildi, PC yanıtı bekleniyor..."
-            securityStatusText.setTextColor(Color.parseColor("#F59E0B"))
-        }
-        enqueueFrames(frames)
-    }
-
-    private fun handleIncomingChunk(chunk: ByteArray) {
-        val full = assembler.pushChunk(chunk) ?: return
-        if (full.isEmpty()) return
-
-        when (full[0]) {
-            CryptoAndFraming.PACKET_TYPE_HANDSHAKE -> {
-                if (full.size != 33) {
-                    mainHandler.post { appendLog("El sıkışma hatası: Geçersiz paket uzunluğu (${full.size})") }
-                    return
-                }
-                val pcPubKey = full.copyOfRange(1, 33)
-                val kx = localKx ?: CryptoAndFraming.X25519KeyPair().also { localKx = it }
-                try {
-                    sessionKey = kx.deriveSharedAesKey(pcPubKey)
-                    mainHandler.post {
-                        securityStatusText.text = "🔒 Şifreli bağlantı kuruldu"
-                        securityStatusText.setTextColor(Color.parseColor("#22C55E"))
-                        sendBtn.isEnabled = true
-                        appendLog("🔒 Şifreli bağlantı kuruldu (X25519 + AES-256-GCM).")
-                    }
-                } catch (e: Exception) {
-                    mainHandler.post { appendLog("Anahtar türetme hatası: ${e.message}") }
-                }
-            }
-
-            CryptoAndFraming.PACKET_TYPE_ENCRYPTED_MSG -> {
-                val key = sessionKey
-                if (key == null) {
-                    mainHandler.post { appendLog("[Şifreli mesaj alındı ama X25519 henüz tamamlanmadı]") }
-                    return
-                }
-                val encPayload = full.copyOfRange(1, full.size)
-                val text = try {
-                    String(CryptoAndFraming.decryptAesGcm(key, encPayload), Charsets.UTF_8)
-                } catch (e: Exception) {
-                    "[Çözme hatası: ${e.message}]"
-                }
-                mainHandler.post { appendLog("Karşı: $text") }
-            }
-
-            else -> {
-                val text = String(full, Charsets.UTF_8)
-                mainHandler.post { appendLog("Karşı: $text") }
-            }
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun connectToDevice(device: BluetoothDevice) {
-        statusText.text = "Bağlanılıyor: ${device.address}..."
-        securityStatusText.text = "⏳ Otomatik X25519 el sıkışması bekleniyor"
-        securityStatusText.setTextColor(Color.parseColor("#F59E0B"))
-        sendBtn.isEnabled = false
-        sessionKey = null
-        localKx = null
-        resetWriteQueue()
-        assembler.reset()
-        gatt?.close()
-        gatt = device.connectGatt(this, false, object : BluetoothGattCallback() {
-            override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-                if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    mainHandler.post { statusText.text = "Bağlı (${device.address}), servisler aranıyor..." }
-                    g.discoverServices()
-                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    resetWriteQueue()
-                    assembler.reset()
-                    sessionKey = null
-                    mainHandler.post {
-                        statusText.text = "Bağlantı kesildi"
-                        securityStatusText.text = "⏳ Otomatik X25519 el sıkışması bekleniyor"
-                        securityStatusText.setTextColor(Color.parseColor("#F59E0B"))
-                        sendBtn.isEnabled = false
-                    }
-                }
-            }
-
-            override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-                val chatService = g.getService(CHAT_SERVICE_UUID)
-                rxChar = chatService?.getCharacteristic(CHAT_RX_CHAR_UUID)
-                txChar = chatService?.getCharacteristic(CHAT_TX_CHAR_UUID)
-
-                if (rxChar == null) {
-                    for (svc in g.services) {
-                        for (ch in svc.characteristics) {
-                            val props = ch.properties
-                            if (rxChar == null && (props and (BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0) {
-                                rxChar = ch
-                            }
-                            if (txChar == null && (props and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
-                                txChar = ch
-                            }
-                        }
-                    }
-                }
-
-                if (rxChar == null) {
-                    mainHandler.post { statusText.text = "Yazılabilir karakteristik bulunamadı" }
-                    return
-                }
-
-                mainHandler.post {
-                    statusText.text = "Bağlı: ${device.address}"
-                    appendLog("Sistem: GATT servisine bağlanıldı.")
-                }
-
-                val tx = txChar
-                val cccd = tx?.getDescriptor(CCCD_UUID)
-                if (tx != null && cccd != null) {
-                    g.setCharacteristicNotification(tx, true)
-                    val started = writeGattDescriptorCompat(
-                        g,
-                        cccd,
-                        BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    )
-                    if (!started) {
-                        sendAutomaticHandshake()
-                    }
-                } else {
-                    if (tx != null) {
-                        g.setCharacteristicNotification(tx, true)
-                    }
-                    sendAutomaticHandshake()
-                }
-            }
-
-            override fun onDescriptorWrite(
-                g: BluetoothGatt,
-                descriptor: BluetoothGattDescriptor,
-                status: Int
-            ) {
-                if (descriptor.uuid == CCCD_UUID) {
-                    if (status == BluetoothGatt.GATT_SUCCESS) {
-                        sendAutomaticHandshake()
-                    } else {
-                        mainHandler.post {
-                            appendLog("Bildirim (CCCD) hatası (status=$status), yine de el sıkışma deneniyor...")
-                        }
-                        sendAutomaticHandshake()
-                    }
-                }
-            }
-
-            override fun onCharacteristicWrite(
-                g: BluetoothGatt,
-                characteristic: BluetoothGattCharacteristic,
-                status: Int
-            ) {
-                if (status != BluetoothGatt.GATT_SUCCESS) {
-                    resetWriteQueue()
-                    mainHandler.post {
-                        appendLog("GATT yazma hatası (status=$status)")
-                    }
-                    return
-                }
-                val target = rxChar ?: characteristic
-                drainNextQueuedPacket(g, target)
-            }
-
-            override fun onCharacteristicChanged(
-                g: BluetoothGatt,
-                ch: BluetoothGattCharacteristic,
-                value: ByteArray
-            ) {
-                handleIncomingChunk(value)
-            }
-
-            @Deprecated("Deprecated in API 33")
-            override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                    @Suppress("DEPRECATION")
-                    val chunk = ch.value ?: return
-                    handleIncomingChunk(chunk)
-                }
-            }
-        })
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun sendCurrentMessage() {
-        val text = msgInput.text.toString().trim()
-        if (rxChar == null || gatt == null) return
-        if (text.isEmpty()) return
-
-        try {
-            val payload = if (encryptSwitch.isChecked) {
-                val key = sessionKey
-                    ?: throw IllegalStateException("X25519 el sıkışması henüz tamamlanmadı.")
-                CryptoAndFraming.encodeEncryptedPacket(key, text.toByteArray(Charsets.UTF_8))
-            } else {
-                text.toByteArray(Charsets.UTF_8)
-            }
-
-            val frames = CryptoAndFraming.chunkMessage(payload, 20)
-            enqueueFrames(frames)
-
-            msgInput.setText("")
-            appendLog("Ben: $text")
-        } catch (e: Exception) {
-            appendLog("Gönderme hatası: ${e.message}")
-        }
-    }
-
-    private fun appendLog(line: String) {
-        logView.append("$line\n")
+        activeScanCallback = null
     }
 }

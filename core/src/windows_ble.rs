@@ -1,29 +1,45 @@
 use async_trait::async_trait;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use windows::core::IInspectable;
 use windows::Devices::Bluetooth::Advertisement::{
     BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
+    BluetoothLEScanningMode,
 };
-use windows::Devices::Bluetooth::BluetoothLEDevice;
+use windows::Devices::Bluetooth::{
+    BluetoothCacheMode, BluetoothConnectionStatus, BluetoothLEDevice,
+};
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristic, GattCharacteristicProperties,
-    GattClientCharacteristicConfigurationDescriptorValue, GattCommunicationStatus,
-    GattValueChangedEventArgs,
+    GattClientCharacteristicConfigurationDescriptorValue, GattCommunicationStatus, GattSession,
+    GattValueChangedEventArgs, GattWriteOption,
 };
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Storage::Streams::{DataReader, DataWriter};
 
 use crate::bluetooth::{BluetoothAdapter, BluetoothDevice};
+use crate::windows_ble_peripheral::{CHAT_RX_CHAR_UUID, CHAT_SERVICE_UUID, CHAT_TX_CHAR_UUID};
 
 type RxQueue = Arc<Mutex<VecDeque<Vec<u8>>>>;
 
-#[derive(Default)]
+struct DiscoveredEntry {
+    name: Option<String>,
+    has_chat_service: bool,
+}
+
 struct ConnectionState {
     device: Option<BluetoothLEDevice>,
     tx_characteristic: Option<GattCharacteristic>,
     rx_characteristic: Option<GattCharacteristic>,
+    rx_token: Option<EventRegistrationToken>,
+    gatt_session: Option<GattSession>,
+    conn_token: Option<EventRegistrationToken>,
+    mtu_token: Option<EventRegistrationToken>,
+    connected: Arc<AtomicBool>,
+    negotiated_mtu: Arc<AtomicUsize>,
 }
 
 /// Real Windows BLE adapter powered by WinRT (`windows` crate).
@@ -31,6 +47,8 @@ pub struct WindowsBleAdapter {
     scan_duration: Duration,
     state: Mutex<ConnectionState>,
     rx_buffer: RxQueue,
+    connected: Arc<AtomicBool>,
+    negotiated_mtu: Arc<AtomicUsize>,
 }
 
 impl WindowsBleAdapter {
@@ -39,10 +57,24 @@ impl WindowsBleAdapter {
     }
 
     pub fn with_scan_duration(scan_duration: Duration) -> Self {
+        let connected = Arc::new(AtomicBool::new(false));
+        let negotiated_mtu = Arc::new(AtomicUsize::new(20));
         Self {
             scan_duration,
-            state: Mutex::new(ConnectionState::default()),
+            state: Mutex::new(ConnectionState {
+                device: None,
+                tx_characteristic: None,
+                rx_characteristic: None,
+                rx_token: None,
+                gatt_session: None,
+                conn_token: None,
+                mtu_token: None,
+                connected: Arc::clone(&connected),
+                negotiated_mtu: Arc::clone(&negotiated_mtu),
+            }),
             rx_buffer: Arc::new(Mutex::new(VecDeque::new())),
+            connected,
+            negotiated_mtu,
         }
     }
 
@@ -67,7 +99,8 @@ impl WindowsBleAdapter {
             .map_err(|e| format!("Failed to parse Bluetooth address '{address}': {e}"))
     }
     fn discover_blocking(scan_duration: Duration) -> Vec<BluetoothDevice> {
-        let discovered: Arc<Mutex<HashMap<u64, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let discovered: Arc<Mutex<HashMap<u64, DiscoveredEntry>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let discovered_clone = Arc::clone(&discovered);
 
         let watcher = match BluetoothLEAdvertisementWatcher::new() {
@@ -75,27 +108,38 @@ impl WindowsBleAdapter {
             Err(_) => return Vec::new(),
         };
 
+        let _ = watcher.SetScanningMode(BluetoothLEScanningMode::Active);
+
         let handler = TypedEventHandler::new(
             move |_watcher: &Option<BluetoothLEAdvertisementWatcher>,
                   args: &Option<BluetoothLEAdvertisementReceivedEventArgs>| {
                 if let Some(args) = args {
                     if let Ok(addr) = args.BluetoothAddress() {
-                        let name = args
-                            .Advertisement()
-                            .ok()
-                            .and_then(|adv| adv.LocalName().ok())
+                        let adv = args.Advertisement().ok();
+                        let local_name = adv
+                            .as_ref()
+                            .and_then(|a| a.LocalName().ok())
                             .map(|s| s.to_string())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "Unknown BLE Device".to_string());
+                            .filter(|s| !s.is_empty());
+                        let has_chat_service = adv
+                            .as_ref()
+                            .and_then(|a| a.ServiceUuids().ok())
+                            .is_some_and(|uuids| {
+                                uuids.into_iter().any(|uuid| uuid == CHAT_SERVICE_UUID)
+                            });
 
                         if let Ok(mut map) = discovered_clone.lock() {
                             map.entry(addr)
                                 .and_modify(|existing| {
-                                    if existing == "Unknown BLE Device" && name != "Unknown BLE Device" {
-                                        *existing = name.clone();
+                                    existing.has_chat_service |= has_chat_service;
+                                    if existing.name.is_none() && local_name.is_some() {
+                                        existing.name = local_name.clone();
                                     }
                                 })
-                                .or_insert(name);
+                                .or_insert(DiscoveredEntry {
+                                    name: local_name,
+                                    has_chat_service,
+                                });
                         }
                     }
                 }
@@ -119,15 +163,55 @@ impl WindowsBleAdapter {
         let _ = watcher.RemoveReceived(token);
 
         let map = discovered.lock().unwrap();
-        let mut devices: Vec<BluetoothDevice> = map
+        let mut entries: Vec<(bool, BluetoothDevice)> = map
             .iter()
-            .map(|(&addr, name)| BluetoothDevice {
-                name: name.clone(),
-                address: Self::format_address(addr),
+            .map(|(&addr, entry)| {
+                let name = if entry.has_chat_service {
+                    match &entry.name {
+                        Some(n) => format!("{n} (Bluetooth Chat)"),
+                        None => "Bluetooth Chat PC/Peer".to_string(),
+                    }
+                } else {
+                    entry
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| "Unknown BLE Device".to_string())
+                };
+                (
+                    entry.has_chat_service,
+                    BluetoothDevice {
+                        name,
+                        address: Self::format_address(addr),
+                    },
+                )
             })
             .collect();
-        devices.sort_by(|a, b| a.address.cmp(&b.address));
-        devices
+        entries.sort_by(|(a_chat, a_dev), (b_chat, b_dev)| {
+            b_chat.cmp(a_chat).then_with(|| a_dev.address.cmp(&b_dev.address))
+        });
+        entries.into_iter().map(|(_, dev)| dev).collect()
+    }
+
+    fn cleanup_state(state: &mut ConnectionState) {
+        if let (Some(ref rx), Some(token)) = (&state.rx_characteristic, state.rx_token.take()) {
+            let _ = rx.RemoveValueChanged(token);
+        }
+        if let (Some(ref session), Some(token)) = (&state.gatt_session, state.mtu_token.take()) {
+            let _ = session.RemoveMaxPduSizeChanged(token);
+        }
+        if let (Some(ref dev), Some(token)) = (&state.device, state.conn_token.take()) {
+            let _ = dev.RemoveConnectionStatusChanged(token);
+        }
+        state.tx_characteristic = None;
+        state.rx_characteristic = None;
+        if let Some(session) = state.gatt_session.take() {
+            let _ = session.Close();
+        }
+        if let Some(dev) = state.device.take() {
+            let _ = dev.Close();
+        }
+        state.connected.store(false, Ordering::SeqCst);
+        state.negotiated_mtu.store(20, Ordering::SeqCst);
     }
 }
 
@@ -153,19 +237,46 @@ impl BluetoothAdapter for WindowsBleAdapter {
 
     async fn connect(&self, device: &BluetoothDevice) -> Result<(), String> {
         let addr = Self::parse_address(&device.address)?;
+        {
+            let mut state = self.state.lock().unwrap();
+            Self::cleanup_state(&mut state);
+            self.rx_buffer.lock().unwrap().clear();
+        }
         let rx_queue = Arc::clone(&self.rx_buffer);
+        let connected = Arc::clone(&self.connected);
+        let negotiated_mtu = Arc::clone(&self.negotiated_mtu);
 
         // WinRT `.get()` calls block the calling thread; run them on the blocking pool.
-        let (ble_device, tx_char, rx_char) =
-            tokio::task::spawn_blocking(move || Self::connect_blocking(addr, rx_queue))
-                .await
-                .map_err(|e| format!("BLE connect task failed: {e}"))??;
+        let handles = tokio::task::spawn_blocking(move || {
+            Self::connect_blocking(addr, rx_queue, connected, negotiated_mtu)
+        })
+        .await
+        .map_err(|e| format!("BLE connect task failed: {e}"))??;
 
         let mut state = self.state.lock().unwrap();
-        state.device = Some(ble_device);
-        state.tx_characteristic = tx_char;
-        state.rx_characteristic = rx_char;
+        state.device = Some(handles.device);
+        state.tx_characteristic = handles.tx_characteristic;
+        state.rx_characteristic = handles.rx_characteristic;
+        state.rx_token = handles.rx_token;
+        state.gatt_session = handles.gatt_session;
+        state.conn_token = handles.conn_token;
+        state.mtu_token = handles.mtu_token;
         Ok(())
+    }
+
+    async fn disconnect(&self) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        Self::cleanup_state(&mut state);
+        self.rx_buffer.lock().unwrap().clear();
+        Ok(())
+    }
+
+    fn negotiated_mtu(&self) -> usize {
+        self.negotiated_mtu.load(Ordering::SeqCst)
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
     }
 
     async fn send(&self, data: &[u8]) -> Result<(), String> {
@@ -189,11 +300,15 @@ impl BluetoothAdapter for WindowsBleAdapter {
     }
 }
 
-type ConnectedHandles = (
-    BluetoothLEDevice,
-    Option<GattCharacteristic>,
-    Option<GattCharacteristic>,
-);
+struct ConnectedHandles {
+    device: BluetoothLEDevice,
+    tx_characteristic: Option<GattCharacteristic>,
+    rx_characteristic: Option<GattCharacteristic>,
+    rx_token: Option<EventRegistrationToken>,
+    gatt_session: Option<GattSession>,
+    conn_token: Option<EventRegistrationToken>,
+    mtu_token: Option<EventRegistrationToken>,
+}
 
 impl WindowsBleAdapter {
     fn write_blocking(tx: &GattCharacteristic, data: &[u8]) -> Result<(), String> {
@@ -205,11 +320,24 @@ impl WindowsBleAdapter {
             .DetachBuffer()
             .map_err(|e| format!("DataWriter::DetachBuffer failed: {e}"))?;
 
-        let status = tx
-            .WriteValueAsync(&buffer)
-            .map_err(|e| format!("WriteValueAsync failed: {e}"))?
-            .get()
-            .map_err(|e| format!("GATT write failed: {e}"))?;
+        let write_without_response = tx.CharacteristicProperties().ok().is_some_and(|props| {
+            (props & GattCharacteristicProperties::WriteWithoutResponse)
+                == GattCharacteristicProperties::WriteWithoutResponse
+                && (props & GattCharacteristicProperties::Write)
+                    != GattCharacteristicProperties::Write
+        });
+
+        let status = if write_without_response {
+            tx.WriteValueWithOptionAsync(&buffer, GattWriteOption::WriteWithoutResponse)
+                .map_err(|e| format!("WriteValueWithOptionAsync failed: {e}"))?
+                .get()
+                .map_err(|e| format!("GATT write failed: {e}"))?
+        } else {
+            tx.WriteValueAsync(&buffer)
+                .map_err(|e| format!("WriteValueAsync failed: {e}"))?
+                .get()
+                .map_err(|e| format!("GATT write failed: {e}"))?
+        };
 
         if status != GattCommunicationStatus::Success {
             return Err(format!("GATT write returned non-success status: {status:?}"));
@@ -217,17 +345,28 @@ impl WindowsBleAdapter {
         Ok(())
     }
 
-    fn connect_blocking(addr: u64, rx_queue: RxQueue) -> Result<ConnectedHandles, String> {
+    fn connect_blocking(
+        addr: u64,
+        rx_queue: RxQueue,
+        connected: Arc<AtomicBool>,
+        negotiated_mtu: Arc<AtomicUsize>,
+    ) -> Result<ConnectedHandles, String> {
         let ble_device = BluetoothLEDevice::FromBluetoothAddressAsync(addr)
             .map_err(|e| format!("FromBluetoothAddressAsync failed: {e}"))?
             .get()
             .map_err(|e| format!("Failed to connect to BLE device: {e}"))?;
 
-        let services_result = ble_device
-            .GetGattServicesAsync()
-            .map_err(|e| format!("GetGattServicesAsync failed: {e}"))?
-            .get()
-            .map_err(|e| format!("Failed to query GATT services: {e}"))?;
+        let services_result = match ble_device
+            .GetGattServicesWithCacheModeAsync(BluetoothCacheMode::Uncached)
+            .and_then(|op| op.get())
+        {
+            Ok(res) if res.Status().ok() == Some(GattCommunicationStatus::Success) => res,
+            _ => ble_device
+                .GetGattServicesAsync()
+                .map_err(|e| format!("GetGattServicesAsync failed: {e}"))?
+                .get()
+                .map_err(|e| format!("Failed to query GATT services: {e}"))?,
+        };
 
         if services_result.Status().map_err(|e| e.to_string())? != GattCommunicationStatus::Success {
             return Err("GATT service discovery did not succeed".to_string());
@@ -236,8 +375,11 @@ impl WindowsBleAdapter {
         let services = services_result.Services().map_err(|e| e.to_string())?;
         let mut tx_char: Option<GattCharacteristic> = None;
         let mut rx_char: Option<GattCharacteristic> = None;
+        let mut fallback_tx: Option<GattCharacteristic> = None;
+        let mut fallback_rx: Option<GattCharacteristic> = None;
 
         for service in services {
+            let is_chat_service = service.Uuid().ok() == Some(CHAT_SERVICE_UUID);
             let chars_result = match service.GetCharacteristicsAsync() {
                 Ok(op) => match op.get() {
                     Ok(res) => res,
@@ -255,6 +397,16 @@ impl WindowsBleAdapter {
             };
 
             for ch in characteristics {
+                let uuid = ch.Uuid().ok();
+                if is_chat_service {
+                    // Central writes to Peripheral's RX char (`6E400002`) and listens to TX char (`6E400003`).
+                    if uuid == Some(CHAT_RX_CHAR_UUID) {
+                        tx_char = Some(ch.clone());
+                    } else if uuid == Some(CHAT_TX_CHAR_UUID) {
+                        rx_char = Some(ch.clone());
+                    }
+                }
+
                 let Ok(props) = ch.CharacteristicProperties() else {
                     continue;
                 };
@@ -268,15 +420,11 @@ impl WindowsBleAdapter {
                     || (props & GattCharacteristicProperties::Indicate)
                         == GattCharacteristicProperties::Indicate;
 
-                if tx_char.is_none() && can_write {
-                    tx_char = Some(ch.clone());
+                if fallback_tx.is_none() && can_write {
+                    fallback_tx = Some(ch.clone());
                 }
-                if rx_char.is_none() && can_notify {
-                    rx_char = Some(ch);
-                }
-
-                if tx_char.is_some() && rx_char.is_some() {
-                    break;
+                if fallback_rx.is_none() && can_notify {
+                    fallback_rx = Some(ch);
                 }
             }
 
@@ -285,6 +433,14 @@ impl WindowsBleAdapter {
             }
         }
 
+        if tx_char.is_none() {
+            tx_char = fallback_tx;
+        }
+        if rx_char.is_none() {
+            rx_char = fallback_rx;
+        }
+
+        let mut rx_token: Option<EventRegistrationToken> = None;
         if let Some(ref rx) = rx_char {
             let buffer_clone = Arc::clone(&rx_queue);
             let value_handler = TypedEventHandler::new(
@@ -307,18 +463,86 @@ impl WindowsBleAdapter {
                 },
             );
 
-            rx.ValueChanged(&value_handler)
+            let token = rx
+                .ValueChanged(&value_handler)
                 .map_err(|e| format!("Failed to attach ValueChanged handler: {e}"))?;
+            rx_token = Some(token);
 
-            let _ = rx
+            if let Err(e) = rx
                 .WriteClientCharacteristicConfigurationDescriptorAsync(
                     GattClientCharacteristicConfigurationDescriptorValue::Notify,
                 )
-                .map_err(|e| format!("Failed to enable GATT notifications: {e}"))?
-                .get();
+                .map_err(|e| format!("Failed to enable GATT notifications: {e}"))
+                .and_then(|op| op.get().map_err(|e| format!("Failed to enable GATT notifications: {e}")))
+            {
+                if let Some(tok) = rx_token.take() {
+                    let _ = rx.RemoveValueChanged(tok);
+                }
+                let _ = ble_device.Close();
+                return Err(e);
+            }
         }
 
-        Ok((ble_device, tx_char, rx_char))
+        let conn_flag = Arc::clone(&connected);
+        let conn_token = ble_device
+            .ConnectionStatusChanged(&TypedEventHandler::new(
+                move |sender: &Option<BluetoothLEDevice>, _args: &Option<IInspectable>| {
+                    if let Some(dev) = sender {
+                        if let Ok(status) = dev.ConnectionStatus() {
+                            conn_flag.store(
+                                status == BluetoothConnectionStatus::Connected,
+                                Ordering::SeqCst,
+                            );
+                        }
+                    }
+                    Ok(())
+                },
+            ))
+            .ok();
+
+        if let Ok(status) = ble_device.ConnectionStatus() {
+            connected.store(
+                status == BluetoothConnectionStatus::Connected,
+                Ordering::SeqCst,
+            );
+        }
+
+        let mut gatt_session: Option<GattSession> = None;
+        let mut mtu_token: Option<EventRegistrationToken> = None;
+        if let Ok(device_id) = ble_device.BluetoothDeviceId() {
+            if let Ok(op) = GattSession::FromDeviceIdAsync(&device_id) {
+                if let Ok(session) = op.get() {
+                    if let Ok(pdu) = session.MaxPduSize() {
+                        negotiated_mtu.store((pdu as usize).clamp(20, 244), Ordering::SeqCst);
+                    }
+                    let mtu_flag = Arc::clone(&negotiated_mtu);
+                    mtu_token = session
+                        .MaxPduSizeChanged(&TypedEventHandler::new(
+                            move |sender: &Option<GattSession>, _args: &Option<IInspectable>| {
+                                if let Some(sess) = sender {
+                                    if let Ok(pdu) = sess.MaxPduSize() {
+                                        mtu_flag
+                                            .store((pdu as usize).clamp(20, 244), Ordering::SeqCst);
+                                    }
+                                }
+                                Ok(())
+                            },
+                        ))
+                        .ok();
+                    gatt_session = Some(session);
+                }
+            }
+        }
+
+        Ok(ConnectedHandles {
+            device: ble_device,
+            tx_characteristic: tx_char,
+            rx_characteristic: rx_char,
+            rx_token,
+            gatt_session,
+            conn_token,
+            mtu_token,
+        })
     }
 }
 

@@ -79,6 +79,10 @@
       border: 1px solid var(--border);
       font-size: 12px;
     }
+    .security-card.mitm-alert {
+      border-color: var(--danger);
+      background: rgba(239, 68, 68, 0.14);
+    }
     .security-badge {
       font-weight: 600;
       font-size: 13px;
@@ -87,6 +91,14 @@
     .security-badge.ready {
       color: var(--success);
     }
+    .trust-badge {
+      font-weight: 600;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .trust-badge.unverified { color: var(--warning); }
+    .trust-badge.trusted { color: var(--success); }
+    .trust-badge.mismatch { color: var(--danger); }
     .fp-line {
       font-family: monospace;
       font-size: 11px;
@@ -171,6 +183,28 @@
       color: var(--muted);
       font-size: 12px;
     }
+    .msg-time {
+      display: block;
+      font-size: 10px;
+      opacity: 0.72;
+      margin-top: 3px;
+      text-align: right;
+    }
+    .file-meta {
+      display: block;
+      font-size: 11px;
+      opacity: 0.85;
+      margin-top: 4px;
+      word-break: break-all;
+    }
+    .chat-img-preview {
+      max-width: 220px;
+      max-height: 180px;
+      border-radius: 6px;
+      margin-top: 6px;
+      display: block;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+    }
     .composer {
       padding: 12px 16px;
       border-top: 1px solid var(--border);
@@ -213,9 +247,13 @@
       <div class="device-list" id="deviceList">
         <div class="msg sys">Tarama başlatın veya Peripheral yayını açın.</div>
       </div>
-      <div class="security-card">
+      <div class="security-card" id="securityCard">
         <span>Şifreleme Durumu:</span>
         <div id="encStatusBadge" class="security-badge">⏳ Otomatik X25519 Bekleniyor</div>
+        <div id="sasCodeText" class="fp-line" style="display: none; font-size: 13px; color: #f8fafc; font-weight: 600;"></div>
+        <div id="trustBadge" class="trust-badge" style="display: none;"></div>
+        <div id="peerFpText" class="fp-line" style="display: none;"></div>
+        <button type="button" id="approvePeerBtn" style="display: none; padding: 6px 10px; font-size: 12px; background: var(--warning); color: #0f172a; font-weight: 600;">Cihazı Onayla (SAS Eşleşti)</button>
         <div id="localFpText" class="fp-line">Kimlik: yükleniyor...</div>
       </div>
     </aside>
@@ -223,10 +261,16 @@
     <main class="chat-area">
       <div class="status-bar">
         <span id="connStatus">Bağlı cihaz yok</span>
-        <button id="pollBtn" style="padding: 3px 10px; font-size: 11px;">Mesajları Al</button>
+        <div style="display: flex; gap: 6px;">
+          <button id="clearBtn" style="padding: 3px 10px; font-size: 11px; background: #334155;">Sohbeti Temizle</button>
+          <button id="disconnectBtn" style="padding: 3px 10px; font-size: 11px; background: #475569;" disabled>Bağlantıyı Kes</button>
+          <button id="pollBtn" style="padding: 3px 10px; font-size: 11px;">Mesajları Al</button>
+        </div>
       </div>
       <div class="messages" id="messages"></div>
       <form class="composer" id="chatForm">
+        <input type="file" id="fileInput" style="display: none;" />
+        <button type="button" id="fileBtn" style="background: #334155;" title="Küçük dosya veya görsel gönder (maks. 14 KB)" disabled>📎 Dosya</button>
         <input type="text" id="msgInput" placeholder="Mesaj yazın..." disabled />
         <button type="submit" id="sendBtn" disabled>Gönder</button>
       </form>
@@ -235,54 +279,220 @@
 
   <script>
     const invoke = window.__TAURI__.tauri.invoke;
+    const MAX_BLE_FILE_BYTES = 14 * 1024;
     const scanBtn = document.getElementById("scanBtn");
     const advBtn = document.getElementById("advBtn");
     const deviceList = document.getElementById("deviceList");
     const connStatus = document.getElementById("connStatus");
     const messages = document.getElementById("messages");
     const chatForm = document.getElementById("chatForm");
+    const fileInput = document.getElementById("fileInput");
+    const fileBtn = document.getElementById("fileBtn");
     const msgInput = document.getElementById("msgInput");
     const sendBtn = document.getElementById("sendBtn");
     const pollBtn = document.getElementById("pollBtn");
+    const clearBtn = document.getElementById("clearBtn");
+    const disconnectBtn = document.getElementById("disconnectBtn");
     const mockModeEl = document.getElementById("mockMode");
     const encryptModeEl = document.getElementById("encryptMode");
     const encStatusBadge = document.getElementById("encStatusBadge");
+    const securityCard = document.getElementById("securityCard");
+    const sasCodeText = document.getElementById("sasCodeText");
+    const trustBadge = document.getElementById("trustBadge");
+    const peerFpText = document.getElementById("peerFpText");
+    const approvePeerBtn = document.getElementById("approvePeerBtn");
     const localFpText = document.getElementById("localFpText");
 
     let selectedDevice = null;
     let isAdvertising = false;
+    let isHandshakeReady = false;
+    let currentTrustStatus = "Unverified";
+    let currentPeerFingerprint = "";
+    let currentHandshakeAuthenticated = false;
+    let mitmWarnedThisSession = false;
     let handshakeAnnounced = false;
 
-    function setHandshakeUi(ready) {
-      if (ready) {
-        encStatusBadge.textContent = "🔒 Şifreli Bağlantı Hazır";
-        encStatusBadge.classList.add("ready");
-        if (!handshakeAnnounced) {
-          handshakeAnnounced = true;
-          addMsg("🔒 Otomatik X25519 el sıkışması tamamlandı, şifreli bağlantı hazır.", "sys");
-        }
+    function updateFileButtonState() {
+      const hasPeer = Boolean(selectedDevice || isAdvertising);
+      const mitmBlocked = isHandshakeReady && currentTrustStatus === "KeyMismatch";
+      const waitingHandshake = encryptModeEl.checked && !isHandshakeReady;
+      sendBtn.disabled = !hasPeer || mitmBlocked;
+      fileBtn.disabled = !hasPeer || waitingHandshake || mitmBlocked;
+      if (mitmBlocked) {
+        fileBtn.title = "MITM uyarısı: gönderim engellendi";
+      } else if (hasPeer && waitingHandshake) {
+        fileBtn.title = "X25519 el sıkışması tamamlandığında dosya gönderilebilir";
       } else {
-        encStatusBadge.textContent = "⏳ Otomatik X25519 Bekleniyor";
-        encStatusBadge.classList.remove("ready");
-        handshakeAnnounced = false;
+        fileBtn.title = "Küçük dosya veya görsel gönder (maks. 14 KB)";
       }
     }
 
-    function addMsg(text, type) {
+    encryptModeEl.addEventListener("change", updateFileButtonState);
+
+    approvePeerBtn.addEventListener("click", async () => {
+      try {
+        const st = await invoke("approve_current_peer");
+        applyStatusUpdate(st);
+        addMsg("✅ Karşı cihazın Ed25519 kimliği güvenilir olarak onaylandı.", "sys");
+      } catch (err) {
+        addMsg(`Cihaz onaylama hatası: ${err}`, "sys");
+      }
+    });
+
+    function setHandshakeUi(ready, sasCode = "", trustInfo = null) {
+      isHandshakeReady = Boolean(ready);
+      if (isHandshakeReady) {
+        if (trustInfo) {
+          currentTrustStatus = trustInfo.trust_status || "Unverified";
+          currentPeerFingerprint = trustInfo.peer_fingerprint || "";
+          currentHandshakeAuthenticated = Boolean(trustInfo.handshake_authenticated);
+        }
+
+        if (currentTrustStatus === "KeyMismatch") {
+          encStatusBadge.textContent = "🚨 MITM Uyarısı — Gönderim Engellendi";
+          encStatusBadge.classList.remove("ready");
+          securityCard.classList.add("mitm-alert");
+        } else {
+          encStatusBadge.textContent = currentHandshakeAuthenticated
+            ? "🔒 Şifreli Bağlantı Hazır"
+            : "⚠️ İmzasız 0x01 Bağlantı";
+          encStatusBadge.classList.add("ready");
+          securityCard.classList.remove("mitm-alert");
+        }
+
+        if (sasCode && sasCode !== "------") {
+          sasCodeText.style.display = "block";
+          sasCodeText.textContent = "Doğrulama Kodu (SAS): " + sasCode;
+        }
+
+        if (currentPeerFingerprint) {
+          peerFpText.style.display = "block";
+          peerFpText.textContent = "Karşı Kimlik: " + currentPeerFingerprint;
+        } else {
+          peerFpText.style.display = "none";
+          peerFpText.textContent = "";
+        }
+
+        trustBadge.style.display = "block";
+        trustBadge.className = "trust-badge";
+        if (currentTrustStatus === "Trusted") {
+          trustBadge.classList.add("trusted");
+          trustBadge.textContent = "✅ Doğrulanmış Cihaz (Ed25519)";
+        } else if (currentTrustStatus === "KeyMismatch") {
+          trustBadge.classList.add("mismatch");
+          trustBadge.textContent = "🚨 KİMLİK ANAHTARI DEĞİŞTİ (MITM UYARISI!)";
+        } else {
+          trustBadge.classList.add("unverified");
+          trustBadge.textContent = "⚠️ Doğrulanmamış Cihaz — SAS kodunu onaylayın";
+        }
+
+        const canApprove =
+          currentHandshakeAuthenticated &&
+          Boolean(currentPeerFingerprint) &&
+          currentTrustStatus !== "Trusted";
+        approvePeerBtn.style.display = canApprove ? "block" : "none";
+
+        if (!handshakeAnnounced) {
+          handshakeAnnounced = true;
+          const sasInfo = sasCode && sasCode !== "------" ? ` | SAS Doğrulama Kodu: ${sasCode}` : "";
+          addMsg(`🔒 Otomatik el sıkışma tamamlandı, şifreli bağlantı hazır${sasInfo}.`, "sys");
+        }
+        if (currentTrustStatus === "KeyMismatch" && !mitmWarnedThisSession) {
+          mitmWarnedThisSession = true;
+          addMsg("🚨 GÜVENLİK UYARISI: Karşı cihazın Ed25519 kimlik anahtarı değişti (olası MITM saldırısı)! Mesaj ve dosya gönderimi engellendi; SAS kodunu doğrulayıp onaylayın veya bağlantıyı kesin.", "sys");
+        }
+      } else {
+        currentTrustStatus = "Unverified";
+        currentPeerFingerprint = "";
+        currentHandshakeAuthenticated = false;
+        mitmWarnedThisSession = false;
+        encStatusBadge.textContent = "⏳ Otomatik X25519 Bekleniyor";
+        encStatusBadge.classList.remove("ready");
+        securityCard.classList.remove("mitm-alert");
+        sasCodeText.style.display = "none";
+        sasCodeText.textContent = "";
+        trustBadge.style.display = "none";
+        trustBadge.className = "trust-badge";
+        trustBadge.textContent = "";
+        peerFpText.style.display = "none";
+        peerFpText.textContent = "";
+        approvePeerBtn.style.display = "none";
+        handshakeAnnounced = false;
+      }
+      updateFileButtonState();
+    }
+
+    function formatTimeStr(tsMs) {
+      const d = tsMs ? new Date(tsMs) : new Date();
+      return d.toTimeString().slice(0, 8);
+    }
+
+    function addMsg(text, type, opts = {}) {
+      const timeStr = formatTimeStr(opts.timestampMs);
       const div = document.createElement("div");
       div.className = "msg " + type;
-      div.textContent = text;
+      if (type === "sys") {
+        div.textContent = `[${timeStr}] ${text}`;
+      } else {
+        const body = document.createElement("span");
+        body.textContent = text;
+        div.appendChild(body);
+        if (opts.imageDataUrl) {
+          const img = document.createElement("img");
+          img.className = "chat-img-preview";
+          img.src = opts.imageDataUrl;
+          img.alt = opts.filename || "görsel";
+          div.appendChild(img);
+        }
+        if (opts.savedPath) {
+          const meta = document.createElement("span");
+          meta.className = "file-meta";
+          meta.textContent = "Kaydedildi: " + opts.savedPath;
+          div.appendChild(meta);
+        }
+        const ts = document.createElement("span");
+        ts.className = "msg-time";
+        ts.textContent = timeStr;
+        div.appendChild(ts);
+      }
       messages.appendChild(div);
       messages.scrollTop = messages.scrollHeight;
     }
+
+    clearBtn.addEventListener("click", async () => {
+      messages.innerHTML = "";
+      try {
+        await invoke("clear_chat_history");
+        addMsg("Yerel şifreli sohbet geçmişi temizlendi.", "sys");
+      } catch (err) {
+        addMsg("Geçmiş temizleme hatası: " + err, "sys");
+      }
+    });
 
     (async () => {
       try {
         const st = await invoke("get_encryption_status");
         localFpText.textContent = "Kimlik: " + st.local_fingerprint;
-        setHandshakeUi(st.handshake_ready);
+        setHandshakeUi(st.handshake_ready, st.sas_code, st);
       } catch (e) {
         localFpText.textContent = "Kimlik yüklenemedi";
+      }
+      try {
+        const history = await invoke("get_chat_history");
+        if (Array.isArray(history) && history.length > 0) {
+          addMsg(`🔒 Yerel şifreli geçmişten ${history.length} kayıt yüklendi.`, "sys");
+          for (const item of history) {
+            const bubbleType = item.direction === "sent" ? "sent" : "recv";
+            addMsg(item.text, bubbleType, {
+              timestampMs: item.timestamp_ms,
+              filename: item.attachment_name,
+              savedPath: item.direction === "recv" ? item.attachment_path : null,
+              imageDataUrl: item.image_data_url
+            });
+          }
+        }
+      } catch (e) {
+        // Ignore empty or fresh history state
       }
     })();
 
@@ -297,6 +507,7 @@
           connStatus.textContent = "Peripheral yayında — Android bağlantısı bekleniyor...";
           msgInput.disabled = false;
           sendBtn.disabled = false;
+          updateFileButtonState();
           addMsg("📡 BLE GATT Server yayını başlatıldı. Telefondan bağlandığınızda anahtar otomatik eşleşecek.", "sys");
         } else {
           await invoke("stop_peripheral");
@@ -308,7 +519,9 @@
             connStatus.textContent = "Bağlı cihaz yok";
             msgInput.disabled = true;
             sendBtn.disabled = true;
+            fileBtn.disabled = true;
           }
+          updateFileButtonState();
           addMsg("BLE GATT Server yayını durduruldu.", "sys");
         }
       } catch (err) {
@@ -352,17 +565,86 @@
         document.querySelectorAll(".device-item").forEach((el) => el.classList.remove("active"));
         itemEl.classList.add("active");
         selectedDevice = dev;
+        disconnectBtn.disabled = false;
         msgInput.disabled = false;
         sendBtn.disabled = false;
-        setHandshakeUi(hs.handshake_ready);
+        setHandshakeUi(hs.handshake_ready, hs.sas_code, hs);
         connStatus.textContent = hs.handshake_ready
-          ? `🔒 Şifreli Bağlantı: ${dev.name} (${dev.address})`
+          ? (hs.trust_status === "KeyMismatch"
+            ? `🚨 MITM UYARISI: ${dev.name} (${dev.address}) kimliği değişti!`
+            : `🔒 Şifreli Bağlantı: ${dev.name} (${dev.address})`)
           : `Bağlı: ${dev.name} (${dev.address}) — X25519 bekleniyor...`;
       } catch (err) {
         connStatus.textContent = "Bağlantı başarısız";
         addMsg(`Bağlantı hatası: ${err}`, "sys");
       }
     }
+
+    disconnectBtn.addEventListener("click", async () => {
+      try {
+        await invoke("disconnect_device", { useMock: mockModeEl.checked });
+        selectedDevice = null;
+        disconnectBtn.disabled = true;
+        document.querySelectorAll(".device-item").forEach((el) => el.classList.remove("active"));
+        setHandshakeUi(false);
+        if (!isAdvertising) {
+          connStatus.textContent = "Bağlı cihaz yok";
+          msgInput.disabled = true;
+          sendBtn.disabled = true;
+          fileBtn.disabled = true;
+        } else {
+          connStatus.textContent = "Peripheral yayında — Android bağlantısı bekleniyor...";
+        }
+        addMsg("Bağlantı kesildi.", "sys");
+      } catch (err) {
+        addMsg(`Bağlantı kesme hatası: ${err}`, "sys");
+      }
+    });
+
+    fileBtn.addEventListener("click", () => {
+      if (!selectedDevice && !isAdvertising) return;
+      fileInput.value = "";
+      fileInput.click();
+    });
+
+    fileInput.addEventListener("change", async () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      if (!selectedDevice && !isAdvertising) return;
+      if (file.size === 0) {
+        addMsg("Boş dosya gönderilemez.", "sys");
+        return;
+      }
+      if (file.size > MAX_BLE_FILE_BYTES) {
+        addMsg(`Dosya çok büyük (${file.size} B). BLE üzerinden tek seferde en fazla 14 KB gönderilebilir.`, "sys");
+        return;
+      }
+      try {
+        const buf = await file.arrayBuffer();
+        const bytes = Array.from(new Uint8Array(buf));
+        let previewUrl = null;
+        if (file.type && file.type.startsWith("image/")) {
+          previewUrl = await new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => resolve(null);
+            reader.readAsDataURL(file);
+          });
+        }
+        const cleanName = await invoke("send_file", {
+          filename: file.name,
+          data: bytes,
+          encrypted: encryptModeEl.checked,
+          useMock: mockModeEl.checked
+        });
+        addMsg(`📎 ${cleanName} (${file.size} B)`, "sent", {
+          filename: cleanName,
+          imageDataUrl: previewUrl
+        });
+      } catch (err) {
+        addMsg(`Dosya gönderme hatası: ${err}`, "sys");
+      }
+    });
 
     chatForm.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -381,28 +663,86 @@
       }
     });
 
+    function applyStatusUpdate(st) {
+      if (selectedDevice && !mockModeEl.checked && st.central_connected === false) {
+        selectedDevice = null;
+        document.querySelectorAll(".device-item").forEach((el) => el.classList.remove("active"));
+        disconnectBtn.disabled = true;
+        setHandshakeUi(false);
+        if (!isAdvertising) {
+          msgInput.disabled = true;
+          sendBtn.disabled = true;
+          fileBtn.disabled = true;
+          connStatus.textContent = "Bağlı cihaz yok";
+        } else {
+          connStatus.textContent = "Peripheral yayında — Android bağlantısı bekleniyor...";
+        }
+        addMsg("Bağlı BLE cihazının bağlantısı koptu.", "sys");
+      }
+      if (st.handshake_ready) {
+        setHandshakeUi(true, st.sas_code, st);
+        if (st.trust_status === "KeyMismatch") {
+          connStatus.textContent = "🚨 MITM UYARISI: Kimlik Anahtarı Değişti — Gönderim Engellendi!";
+        } else if (isAdvertising && !selectedDevice) {
+          const countText = st.peripheral_clients > 0 ? ` (${st.peripheral_clients} istemci)` : "";
+          connStatus.textContent = `🔒 Android bağlı${countText} — Şifreli Bağlantı Hazır`;
+        } else if (selectedDevice) {
+          connStatus.textContent = `🔒 Şifreli Bağlantı: ${selectedDevice.name} (${selectedDevice.address})`;
+        }
+      } else if (handshakeAnnounced) {
+        setHandshakeUi(false);
+        if (isAdvertising && !selectedDevice) {
+          connStatus.textContent = "Peripheral yayında — Android bağlantısı bekleniyor...";
+          addMsg("İstemci bağlantısı kesildi, yeni el sıkışma bekleniyor.", "sys");
+        }
+      }
+    }
+
+    function renderReceivedBatch(batch) {
+      const msgs = Array.isArray(batch) ? batch : (batch && Array.isArray(batch.messages) ? batch.messages : []);
+      const files = batch && Array.isArray(batch.files) ? batch.files : [];
+      let count = 0;
+      for (const msg of msgs) {
+        addMsg(msg, "recv");
+        count++;
+      }
+      for (const f of files) {
+        addMsg(`📎 ${f.filename} (${f.size} B)`, "recv", {
+          filename: f.filename,
+          savedPath: f.saved_path,
+          imageDataUrl: f.image_data_url
+        });
+        count++;
+      }
+      return count;
+    }
+
+    if (window.__TAURI__.event && window.__TAURI__.event.listen) {
+      window.__TAURI__.event.listen("ble-event", (ev) => {
+        if (mockModeEl.checked) return;
+        const payload = ev.payload;
+        if (!payload) return;
+        if (payload.status) {
+          applyStatusUpdate(payload.status);
+        }
+        renderReceivedBatch(payload);
+      });
+    }
+
     let isPolling = false;
 
     async function pollIncomingMessages(manual = false) {
       if (isPolling) return;
       isPolling = true;
       try {
-        const list = await invoke("receive_messages", {
+        const batch = await invoke("receive_messages", {
           encrypted: encryptModeEl.checked,
           useMock: mockModeEl.checked
         });
         const st = await invoke("get_encryption_status");
-        if (st.handshake_ready) {
-          setHandshakeUi(true);
-          if (isAdvertising && !selectedDevice) {
-            connStatus.textContent = "🔒 Android bağlı — Şifreli Bağlantı Hazır";
-          }
-        }
-        if (Array.isArray(list) && list.length > 0) {
-          for (const msg of list) {
-            addMsg(msg, "recv");
-          }
-        } else if (manual) {
+        applyStatusUpdate(st);
+        const added = renderReceivedBatch(batch);
+        if (added === 0 && manual) {
           addMsg("Yeni mesaj yok.", "sys");
         }
       } catch (err) {
@@ -418,8 +758,9 @@
       pollIncomingMessages(true);
     });
 
+    // In real BLE mode, Rust pushes `ble-event` every 150ms; JS interval only polls Mock Mode.
     setInterval(() => {
-      if (selectedDevice || isAdvertising) {
+      if (mockModeEl.checked && (selectedDevice || isAdvertising)) {
         pollIncomingMessages(false);
       }
     }, 500);
