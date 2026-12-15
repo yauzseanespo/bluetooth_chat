@@ -18,7 +18,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.ParcelUuid
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -33,12 +32,19 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
         private const val SCAN_DURATION_MS = 10_000L
     }
 
+    private enum class PendingPermAction {
+        SCAN,
+        ADVERTISE
+    }
+
     private var bluetoothAdapter: BluetoothAdapter? = null
-    private val discoveredDevices = linkedMapOf<String, Boolean>() // address -> isChatPc
+    private val discoveredDevices = linkedMapOf<String, Boolean>() // address -> isChatPeer
     private val deviceButtons = mutableMapOf<String, Button>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeScanCallback: ScanCallback? = null
     private var suppressSwitchListener = false
+    private var isCurrentlyAdvertising = false
+    private var pendingPermAction: PendingPermAction? = null
 
     private lateinit var statusText: TextView
     private lateinit var localFingerprintText: TextView
@@ -55,6 +61,7 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
     private lateinit var fileBtn: Button
     private lateinit var sendBtn: Button
     private lateinit var scanBtn: Button
+    private lateinit var advertiseBtn: Button
     private lateinit var disconnectBtn: Button
     private lateinit var clearHistoryBtn: Button
 
@@ -69,8 +76,13 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
+        val action = pendingPermAction
+        pendingPermAction = null
         if (grants.values.all { it }) {
-            startBleScan()
+            when (action) {
+                PendingPermAction.ADVERTISE -> togglePeripheralAdvertising()
+                PendingPermAction.SCAN, null -> startBleScan()
+            }
         } else {
             BleSessionManager.appendSystemMessage("Sistem: Bluetooth izinleri verilmedi.")
         }
@@ -91,6 +103,7 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
         stopActiveScan()
         BleSessionManager.detachListener(this)
         if (isFinishing && !isChangingConfigurations) {
+            BleSessionManager.stopPeripheral(silent = true)
             BleSessionManager.disconnect(silent = true)
         }
         super.onDestroy()
@@ -161,13 +174,21 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
             isEnabled = false
             setOnClickListener { BleSessionManager.disconnect(silent = false) }
         }
+        actionRow.addView(scanBtn)
+        actionRow.addView(disconnectBtn)
+
+        val actionRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        advertiseBtn = Button(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            text = "Yayın Başlat (Peripheral)"
+            setOnClickListener { ensurePermissionsAndToggleAdvertise() }
+        }
         clearHistoryBtn = Button(this).apply {
             text = "Geçmişi Sil"
             setOnClickListener { BleSessionManager.clearHistory() }
         }
-        actionRow.addView(scanBtn)
-        actionRow.addView(disconnectBtn)
-        actionRow.addView(clearHistoryBtn)
+        actionRow2.addView(advertiseBtn)
+        actionRow2.addView(clearHistoryBtn)
 
         deviceListLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -240,6 +261,7 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
         root.addView(securityRow)
         root.addView(encryptSwitch)
         root.addView(actionRow)
+        root.addView(actionRow2)
         root.addView(deviceScroll)
         root.addView(logScroll)
         root.addView(transferProgressText)
@@ -262,6 +284,12 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
         sendBtn.isEnabled = state.sendEnabled
         fileBtn.isEnabled = state.fileEnabled
         disconnectBtn.isEnabled = state.disconnectEnabled
+        isCurrentlyAdvertising = state.isAdvertising
+        advertiseBtn.text = if (state.isAdvertising) {
+            "Yayını Durdur"
+        } else {
+            "Yayın Başlat (Peripheral)"
+        }
     }
 
     override fun onChatItemAdded(item: ChatBubbleItem) {
@@ -374,7 +402,7 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
         logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
-    private fun requiredPermissions(): Array<String> {
+    private fun requiredScanPermissions(): Array<String> {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
         } else {
@@ -382,14 +410,46 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
         }
     }
 
+    private fun requiredAdvertisePermissions(): Array<String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            emptyArray()
+        }
+    }
+
     private fun ensurePermissionsAndScan() {
-        val missing = requiredPermissions().filter {
+        val missing = requiredScanPermissions().filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isEmpty()) {
             startBleScan()
         } else {
+            pendingPermAction = PendingPermAction.SCAN
             permLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    private fun ensurePermissionsAndToggleAdvertise() {
+        val missing = requiredAdvertisePermissions().filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            togglePeripheralAdvertising()
+        } else {
+            pendingPermAction = PendingPermAction.ADVERTISE
+            permLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    private fun togglePeripheralAdvertising() {
+        if (isCurrentlyAdvertising) {
+            BleSessionManager.stopPeripheral(silent = false)
+        } else {
+            stopActiveScan()
+            scanBtn.isEnabled = true
+            scanBtn.text = "BLE Tara (10s)"
+            BleSessionManager.startPeripheral()
         }
     }
 
@@ -406,12 +466,6 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
         scanBtn.isEnabled = false
         scanBtn.text = "Taranıyor (10s)..."
 
-        val chatParcelUuid = ParcelUuid(BleSessionManager.CHAT_SERVICE_UUID)
-        val chatServiceFilter = ScanFilter.Builder()
-            .setServiceUuid(chatParcelUuid)
-            .build()
-        val filters = listOf(chatServiceFilter)
-
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
@@ -420,9 +474,18 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val dev = result.device ?: return
                 val addr = dev.address ?: return
-                val hasChatService =
-                    result.scanRecord?.serviceUuids?.contains(chatParcelUuid) == true
-                if (!hasChatService) return
+                val serviceUuids = result.scanRecord?.serviceUuids?.map { it.uuid }
+                val mfgBytes = result.scanRecord?.getManufacturerSpecificData(
+                    CryptoAndFraming.CHAT_MANUFACTURER_ID
+                )
+                if (!CryptoAndFraming.matchesChatAdvertisement(
+                        serviceUuids,
+                        BleSessionManager.CHAT_SERVICE_UUID,
+                        mfgBytes
+                    )
+                ) {
+                    return
+                }
                 val rawName = dev.name ?: result.scanRecord?.deviceName
 
                 if (discoveredDevices.containsKey(addr)) return
@@ -452,7 +515,7 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
         }
 
         activeScanCallback = callback
-        scanner.startScan(filters, settings, callback)
+        scanner.startScan(emptyList<ScanFilter>(), settings, callback)
         mainHandler.postDelayed({
             if (activeScanCallback === callback) {
                 stopActiveScan()
@@ -460,7 +523,7 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
                 scanBtn.text = "BLE Tara (10s)"
                 if (discoveredDevices.isEmpty() && deviceListLayout.childCount == 0) {
                     val emptyHint = TextView(this@MainActivity).apply {
-                        text = "Bluetooth Chat cihazı bulunamadı. PC'de 'Yayın Başlat (Peripheral)' açık mı?"
+                        text = "Bluetooth Chat cihazı bulunamadı. Karşı cihazda Yayın (Peripheral) açık mı?"
                         textSize = 13f
                         setTextColor(Color.parseColor("#94A3B8"))
                         setPadding(8, 12, 8, 12)

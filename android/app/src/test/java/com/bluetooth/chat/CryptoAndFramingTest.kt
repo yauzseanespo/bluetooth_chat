@@ -3,6 +3,7 @@ package com.bluetooth.chat
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
+import java.util.UUID
 
 class CryptoAndFramingTest {
 
@@ -303,5 +304,41 @@ class CryptoAndFramingTest {
             "Bluetooth Chat (EEFF)",
             CryptoAndFraming.formatChatDeviceLabel("Bluetooth Chat (EEFF)", "AA:BB:CC:DD:EE:FF")
         )
+    }
+
+    @Test
+    fun manufacturerDataAndAdvertisementMatchingFilter() {
+        val chatUuid = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
+        val otherUuid = UUID.fromString("0000180F-0000-1000-8000-00805F9B34FB")
+
+        assertTrue(CryptoAndFraming.hasChatManufacturerMagic("BCHT".toByteArray(Charsets.UTF_8)))
+        assertTrue(CryptoAndFraming.hasChatManufacturerMagic("BCHT_v2".toByteArray(Charsets.UTF_8)))
+        assertFalse(CryptoAndFraming.hasChatManufacturerMagic("BCH".toByteArray(Charsets.UTF_8)))
+        assertFalse(CryptoAndFraming.hasChatManufacturerMagic("NOPE".toByteArray(Charsets.UTF_8)))
+        assertFalse(CryptoAndFraming.hasChatManufacturerMagic(null))
+
+        assertTrue(CryptoAndFraming.matchesChatAdvertisement(listOf(chatUuid), chatUuid, null))
+        assertTrue(
+            CryptoAndFraming.matchesChatAdvertisement(
+                emptyList(),
+                chatUuid,
+                "BCHT".toByteArray(Charsets.UTF_8)
+            )
+        )
+        assertTrue(
+            CryptoAndFraming.matchesChatAdvertisement(
+                null,
+                chatUuid,
+                "BCHT1234".toByteArray(Charsets.UTF_8)
+            )
+        )
+        assertFalse(
+            CryptoAndFraming.matchesChatAdvertisement(
+                listOf(otherUuid),
+                chatUuid,
+                "NOPE".toByteArray(Charsets.UTF_8)
+            )
+        )
+        assertFalse(CryptoAndFraming.matchesChatAdvertisement(null, chatUuid, null))
     }
 }

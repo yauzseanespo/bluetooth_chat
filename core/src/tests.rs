@@ -749,3 +749,15 @@ fn windows_ble_service_uuid_filter_and_unnamed_fallback() {
     assert_eq!(filtered[1].address, "AA:BB:CC:DD:EE:FF");
     assert_eq!(filtered[1].name, "Bluetooth Chat (EEFF)");
 }
+
+#[cfg(all(target_os = "windows", any(feature = "btle", feature = "classic")))]
+#[test]
+fn windows_ble_manufacturer_data_matching() {
+    use crate::windows_ble::has_chat_manufacturer_data;
+
+    assert!(has_chat_manufacturer_data(0xFFFF, b"BCHT"));
+    assert!(has_chat_manufacturer_data(0xFFFF, b"BCHT_extra"));
+    assert!(!has_chat_manufacturer_data(0x004C, b"BCHT"));
+    assert!(!has_chat_manufacturer_data(0xFFFF, b"NOPE"));
+    assert!(!has_chat_manufacturer_data(0xFFFF, b"BCH"));
+}

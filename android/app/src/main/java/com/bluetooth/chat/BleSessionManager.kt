@@ -6,13 +6,22 @@ import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothGattServer
+import android.bluetooth.BluetoothGattServerCallback
+import android.bluetooth.BluetoothGattService
+import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
+import android.bluetooth.le.AdvertiseCallback
+import android.bluetooth.le.AdvertiseData
+import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelUuid
 import android.provider.OpenableColumns
 import android.util.Log
 import java.io.ByteArrayOutputStream
@@ -46,7 +55,8 @@ data class UiStateSnapshot(
     val encryptChecked: Boolean,
     val sendEnabled: Boolean,
     val fileEnabled: Boolean,
-    val disconnectEnabled: Boolean
+    val disconnectEnabled: Boolean,
+    val isAdvertising: Boolean
 )
 
 object BleSessionManager {
@@ -92,6 +102,14 @@ object BleSessionManager {
     private var gatt: BluetoothGatt? = null
     private var rxChar: BluetoothGattCharacteristic? = null
     private var txChar: BluetoothGattCharacteristic? = null
+    private var gattServer: BluetoothGattServer? = null
+    private var serverTxChar: BluetoothGattCharacteristic? = null
+    private var advertiser: BluetoothLeAdvertiser? = null
+    private var advertiseCallback: AdvertiseCallback? = null
+    @Volatile
+    private var subscribedPeripheralDevice: BluetoothDevice? = null
+    @Volatile
+    private var isPeripheralAdvertising: Boolean = false
     @Volatile
     private var negotiatedPacketSize: Int = DEFAULT_MTU_PACKET_SIZE
 
@@ -156,7 +174,7 @@ object BleSessionManager {
                     ChatBubbleItem(
                         timeStr = LocalTime.now().format(TIME_FMT),
                         type = BubbleType.SYS,
-                        text = "Hazır. PC'de 'Yayın Başlat (Peripheral)' butonuna basın ve taramayı başlatın."
+                        text = "Hazır. Karşı cihazda 'Yayın Başlat (Peripheral)' butonuna basın veya bu cihazda yayın başlatın."
                     )
                 )
             }
@@ -203,16 +221,26 @@ object BleSessionManager {
         appendBubble(BubbleType.SYS, line, persist = false)
     }
 
+    private fun hasActiveTransport(): Boolean {
+        val peripheralReady = isPeripheralAdvertising &&
+            gattServer != null &&
+            subscribedPeripheralDevice != null &&
+            serverTxChar != null
+        val centralReady = gatt != null && rxChar != null
+        return peripheralReady || centralReady
+    }
+
     private fun buildUiSnapshot(): UiStateSnapshot {
+        val hasTransport = hasActiveTransport()
         val sendEnabled = when {
             isMitmBlocked -> false
-            rxChar == null -> false
+            !hasTransport -> false
             !encryptEnabled -> true
             else -> sessionKey != null
         }
         val fileEnabled = when {
             isMitmBlocked -> false
-            rxChar == null -> false
+            !hasTransport -> false
             !encryptEnabled -> false
             else -> sessionKey != null
         }
@@ -232,7 +260,8 @@ object BleSessionManager {
             encryptChecked = encryptEnabled,
             sendEnabled = sendEnabled,
             fileEnabled = fileEnabled,
-            disconnectEnabled = disconnectEnabled
+            disconnectEnabled = disconnectEnabled,
+            isAdvertising = isPeripheralAdvertising
         )
     }
 
@@ -375,9 +404,38 @@ object BleSessionManager {
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private fun notifyGattServerCompat(
+        server: BluetoothGattServer,
+        device: BluetoothDevice,
+        ch: BluetoothGattCharacteristic,
+        data: ByteArray
+    ): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            server.notifyCharacteristicChanged(device, ch, false, data) == BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            run {
+                ch.value = data
+                server.notifyCharacteristicChanged(device, ch, false)
+            }
+        }
+    }
+
+    private fun sendOutgoingPacket(pkt: ByteArray): Boolean {
+        if (isPeripheralAdvertising) {
+            val server = gattServer ?: return false
+            val dev = subscribedPeripheralDevice ?: return false
+            val tx = serverTxChar ?: return false
+            return notifyGattServerCompat(server, dev, tx, pkt)
+        }
+        val g = gatt ?: return false
+        val target = rxChar ?: return false
+        return writeGattCharacteristicCompat(g, target, pkt)
+    }
+
     private fun enqueueFrames(frames: List<ByteArray>, transferLabel: String? = null) {
-        val g = gatt ?: return
-        val target = rxChar ?: return
+        if (!hasActiveTransport()) return
         var firstPacket: ByteArray? = null
         var startedTransferLabel: String? = null
         synchronized(writeLock) {
@@ -399,7 +457,7 @@ object BleSessionManager {
             notifyTransferProgress(0, lbl)
         }
         firstPacket?.let { pkt ->
-            if (!writeGattCharacteristicCompat(g, target, pkt)) {
+            if (!sendOutgoingPacket(pkt)) {
                 resetWriteQueueAndProgress()
                 appendBubble(
                     BubbleType.SYS,
@@ -410,10 +468,7 @@ object BleSessionManager {
         }
     }
 
-    private fun completeCurrentTransferFrameAndDrain(
-        g: BluetoothGatt,
-        target: BluetoothGattCharacteristic
-    ) {
+    private fun completeCurrentTransferFrameAndDrain() {
         var progressUpdate: Pair<Int, String?>? = null
         val nextPacket: ByteArray? = synchronized(writeLock) {
             val lbl = activeTransferLabel
@@ -443,7 +498,7 @@ object BleSessionManager {
             notifyTransferProgress(pct, lbl)
         }
         nextPacket?.let { pkt ->
-            if (!writeGattCharacteristicCompat(g, target, pkt)) {
+            if (!sendOutgoingPacket(pkt)) {
                 resetWriteQueueAndProgress()
                 appendBubble(
                     BubbleType.SYS,
@@ -451,6 +506,293 @@ object BleSessionManager {
                     persist = false
                 )
             }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun startPeripheral() {
+        val manager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        val bleAdvertiser = manager.adapter?.bluetoothLeAdvertiser
+        if (bleAdvertiser == null) {
+            appendBubble(
+                BubbleType.SYS,
+                "Hata: Bu cihaz BLE Peripheral (Yayın) modunu desteklemiyor veya Bluetooth kapalı.",
+                persist = false
+            )
+            return
+        }
+
+        stopPeripheral(silent = true)
+        disconnect(silent = true)
+
+        synchronized(stateLock) {
+            cancelMtuFallbackLocked()
+            phase = ConnectionPhase.IDLE
+        }
+        localKx = CryptoAndFraming.X25519KeyPair()
+        sessionKey = null
+        pendingPeerIdentityPub = null
+        lastSasCode = null
+        trustStatus = PeerTrustStatus.UNVERIFIED
+        isMitmBlocked = false
+        connectedDeviceAddress = null
+        subscribedPeripheralDevice = null
+        txSeq.set(0L)
+        replayGuard.reset()
+        assembler.reset()
+        negotiatedPacketSize = DEFAULT_MTU_PACKET_SIZE
+
+        val server = manager.openGattServer(appContext, object : BluetoothGattServerCallback() {
+            override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+                if (newState == BluetoothProfile.STATE_DISCONNECTED &&
+                    (subscribedPeripheralDevice == null || device.address == subscribedPeripheralDevice?.address)
+                ) {
+                    resetWriteQueueAndProgress()
+                    assembler.reset()
+                    txSeq.set(0L)
+                    replayGuard.reset()
+                    localKx = CryptoAndFraming.X25519KeyPair()
+                    sessionKey = null
+                    pendingPeerIdentityPub = null
+                    lastSasCode = null
+                    trustStatus = PeerTrustStatus.UNVERIFIED
+                    isMitmBlocked = false
+                    subscribedPeripheralDevice = null
+                    connectedDeviceAddress = null
+                    negotiatedPacketSize = DEFAULT_MTU_PACKET_SIZE
+                    synchronized(stateLock) {
+                        phase = ConnectionPhase.IDLE
+                    }
+                    if (isPeripheralAdvertising) {
+                        statusText = "📡 Yayın aktif (Peripheral) — karşı cihaz bağlantısı bekleniyor..."
+                        peerFingerprint = "Karşı Parmak İzi: -"
+                        securityStatusText = "⏳ Otomatik X25519 el sıkışması bekleniyor"
+                        securityStatusColorHex = "#F59E0B"
+                        approveBtnVisible = false
+                        notifyUiState()
+                        appendBubble(
+                            BubbleType.SYS,
+                            "İstemci bağlantısı kesildi, yeni el sıkışma bekleniyor.",
+                            persist = false
+                        )
+                    }
+                }
+            }
+
+            override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+                negotiatedPacketSize = (mtu - 3).coerceIn(DEFAULT_MTU_PACKET_SIZE, 244)
+            }
+
+            override fun onDescriptorWriteRequest(
+                device: BluetoothDevice,
+                requestId: Int,
+                descriptor: BluetoothGattDescriptor,
+                preparedWrite: Boolean,
+                responseNeeded: Boolean,
+                offset: Int,
+                value: ByteArray?
+            ) {
+                if (responseNeeded) {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+                }
+                if (descriptor.uuid == CCCD_UUID && value != null) {
+                    if (value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ||
+                        value.contentEquals(BluetoothGattDescriptor.ENABLE_INDICATION_VALUE)
+                    ) {
+                        subscribedPeripheralDevice = device
+                        connectedDeviceAddress = device.address
+                        statusText = "Karşı cihaz bağlandı (${device.address}) — el sıkışma bekleniyor..."
+                        notifyUiState()
+                    } else if (value.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)) {
+                        resetWriteQueueAndProgress()
+                        assembler.reset()
+                        txSeq.set(0L)
+                        replayGuard.reset()
+                        localKx = CryptoAndFraming.X25519KeyPair()
+                        sessionKey = null
+                        pendingPeerIdentityPub = null
+                        lastSasCode = null
+                        trustStatus = PeerTrustStatus.UNVERIFIED
+                        isMitmBlocked = false
+                        subscribedPeripheralDevice = null
+                        connectedDeviceAddress = null
+                        synchronized(stateLock) {
+                            phase = ConnectionPhase.IDLE
+                        }
+                        statusText = "📡 Yayın aktif (Peripheral) — karşı cihaz bağlantısı bekleniyor..."
+                        peerFingerprint = "Karşı Parmak İzi: -"
+                        securityStatusText = "⏳ Otomatik X25519 el sıkışması bekleniyor"
+                        securityStatusColorHex = "#F59E0B"
+                        approveBtnVisible = false
+                        notifyUiState()
+                    }
+                }
+            }
+
+            override fun onCharacteristicWriteRequest(
+                device: BluetoothDevice,
+                requestId: Int,
+                characteristic: BluetoothGattCharacteristic,
+                preparedWrite: Boolean,
+                responseNeeded: Boolean,
+                offset: Int,
+                value: ByteArray?
+            ) {
+                if (responseNeeded) {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+                }
+                if (characteristic.uuid == CHAT_RX_CHAR_UUID && value != null) {
+                    if (subscribedPeripheralDevice == null) {
+                        subscribedPeripheralDevice = device
+                    }
+                    if (connectedDeviceAddress == null) {
+                        connectedDeviceAddress = device.address
+                    }
+                    handleIncomingChunk(value)
+                }
+            }
+
+            override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    resetWriteQueueAndProgress()
+                    appendBubble(
+                        BubbleType.SYS,
+                        "GATT bildirim hatası (status=$status)",
+                        persist = false
+                    )
+                    return
+                }
+                completeCurrentTransferFrameAndDrain()
+            }
+        })
+
+        if (server == null) {
+            appendBubble(
+                BubbleType.SYS,
+                "Hata: BLE GATT Server başlatılamadı.",
+                persist = false
+            )
+            return
+        }
+
+        val service = BluetoothGattService(
+            CHAT_SERVICE_UUID,
+            BluetoothGattService.SERVICE_TYPE_PRIMARY
+        )
+        val rxCharDef = BluetoothGattCharacteristic(
+            CHAT_RX_CHAR_UUID,
+            BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+            BluetoothGattCharacteristic.PERMISSION_WRITE
+        )
+        val txCharDef = BluetoothGattCharacteristic(
+            CHAT_TX_CHAR_UUID,
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_READ,
+            BluetoothGattCharacteristic.PERMISSION_READ
+        )
+        val cccd = BluetoothGattDescriptor(
+            CCCD_UUID,
+            BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
+        )
+        txCharDef.addDescriptor(cccd)
+        service.addCharacteristic(rxCharDef)
+        service.addCharacteristic(txCharDef)
+        server.addService(service)
+
+        gattServer = server
+        serverTxChar = txCharDef
+        advertiser = bleAdvertiser
+
+        val advSettings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setConnectable(true)
+            .setTimeout(0)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .build()
+        val advData = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addManufacturerData(
+                CryptoAndFraming.CHAT_MANUFACTURER_ID,
+                CryptoAndFraming.CHAT_MANUFACTURER_MAGIC
+            )
+            .build()
+        val scanResponse = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addServiceUuid(ParcelUuid(CHAT_SERVICE_UUID))
+            .build()
+        val advCb = object : AdvertiseCallback() {
+            override fun onStartFailure(errorCode: Int) {
+                appendBubble(
+                    BubbleType.SYS,
+                    "Hata: BLE yayını başlatılamadı (kod=$errorCode).",
+                    persist = false
+                )
+                stopPeripheral(silent = false)
+            }
+        }
+        advertiseCallback = advCb
+        isPeripheralAdvertising = true
+        bleAdvertiser.startAdvertising(advSettings, advData, scanResponse, advCb)
+
+        statusText = "📡 Yayın aktif (Peripheral) — karşı cihaz bağlantısı bekleniyor..."
+        peerFingerprint = "Karşı Parmak İzi: -"
+        securityStatusText = "⏳ Otomatik X25519 el sıkışması bekleniyor"
+        securityStatusColorHex = "#F59E0B"
+        approveBtnVisible = false
+        disconnectEnabled = false
+        notifyUiState()
+        appendBubble(
+            BubbleType.SYS,
+            "📡 BLE GATT Server yayını başlatıldı. Karşı cihazdan bağlandığınızda anahtar otomatik eşleşecek.",
+            persist = false
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    fun stopPeripheral(silent: Boolean = false) {
+        val cb = advertiseCallback
+        if (cb != null) {
+            try {
+                advertiser?.stopAdvertising(cb)
+            } catch (_: Exception) {
+            }
+        }
+        advertiseCallback = null
+        advertiser = null
+        try {
+            gattServer?.close()
+        } catch (_: Exception) {
+        }
+        gattServer = null
+        serverTxChar = null
+        subscribedPeripheralDevice = null
+        isPeripheralAdvertising = false
+
+        resetWriteQueueAndProgress()
+        assembler.reset()
+        txSeq.set(0L)
+        replayGuard.reset()
+        sessionKey = null
+        localKx = null
+        connectedDeviceAddress = null
+        pendingPeerIdentityPub = null
+        lastSasCode = null
+        trustStatus = PeerTrustStatus.UNVERIFIED
+        isMitmBlocked = false
+        negotiatedPacketSize = DEFAULT_MTU_PACKET_SIZE
+        synchronized(stateLock) {
+            cancelMtuFallbackLocked()
+            phase = ConnectionPhase.IDLE
+        }
+
+        if (!silent) {
+            statusText = "Bağlı cihaz yok"
+            peerFingerprint = "Karşı Parmak İzi: -"
+            securityStatusText = "⏳ Otomatik X25519 el sıkışması bekleniyor"
+            securityStatusColorHex = "#F59E0B"
+            approveBtnVisible = false
+            disconnectEnabled = false
+            notifyUiState()
+            appendBubble(BubbleType.SYS, "Sistem: BLE yayını durduruldu.", persist = false)
         }
     }
 
@@ -480,7 +822,7 @@ object BleSessionManager {
         val hsPacket = CryptoAndFraming.encodeSignedHandshakePacket(localIdentity, kx)
         val frames = CryptoAndFraming.chunkMessage(hsPacket, negotiatedPacketSize)
         peerFingerprint = "Karşı Parmak İzi: Bekleniyor..."
-        securityStatusText = "🔑 İmzalı X25519/Ed25519 el sıkışması gönderildi, PC yanıtı bekleniyor..."
+        securityStatusText = "🔑 İmzalı X25519/Ed25519 el sıkışması gönderildi, karşı cihaz yanıtı bekleniyor..."
         securityStatusColorHex = "#F59E0B"
         approveBtnVisible = false
         notifyUiState()
@@ -573,6 +915,12 @@ object BleSessionManager {
                     val dbgKey = "[DBG-KEY] AES-256 key[0..8]=${CryptoAndFraming.first8Hex(key)} (proto=0x04, mtu=${negotiatedPacketSize}B)"
                     Log.d(LOG_TAG, dbgKey)
 
+                    if (isPeripheralAdvertising) {
+                        val replyPacket = CryptoAndFraming.encodeSignedHandshakePacket(localIdentity, kx)
+                        val replyFrames = CryptoAndFraming.chunkMessage(replyPacket, negotiatedPacketSize)
+                        enqueueFrames(replyFrames)
+                    }
+
                     when (trust) {
                         PeerTrustStatus.TRUSTED -> {
                             securityStatusText = "🔒 Doğrulanmış Cihaz (Ed25519) | SAS: $sas"
@@ -599,7 +947,7 @@ object BleSessionManager {
                             )
                             appendBubble(
                                 BubbleType.SYS,
-                                "🔢 Doğrulama Kodu (SAS): $sas — PC ekranındaki kodla eşleşiyorsa 'SAS Onayla' butonuna basın.",
+                                "🔢 Doğrulama Kodu (SAS): $sas — Karşı cihaz ekranındaki kodla eşleşiyorsa 'SAS Onayla' butonuna basın.",
                                 persist = false
                             )
                         }
@@ -666,6 +1014,11 @@ object BleSessionManager {
                     if (!accepted) return
                     val dbgKey = "[DBG-KEY] AES-256 key[0..8]=${CryptoAndFraming.first8Hex(key)} (proto=0x01, mtu=${negotiatedPacketSize}B)"
                     Log.d(LOG_TAG, dbgKey)
+                    if (isPeripheralAdvertising) {
+                        val replyPacket = CryptoAndFraming.encodeHandshakePacket(kx.publicBytes)
+                        val replyFrames = CryptoAndFraming.chunkMessage(replyPacket, negotiatedPacketSize)
+                        enqueueFrames(replyFrames)
+                    }
                     securityStatusText = "⚠️ İmzasız 0x01 El Sıkışma | SAS: $sas"
                     securityStatusColorHex = "#F59E0B"
                     approveBtnVisible = false
@@ -677,7 +1030,7 @@ object BleSessionManager {
                     )
                     appendBubble(
                         BubbleType.SYS,
-                        "🔢 Doğrulama Kodu (SAS): $sas — PC ekranındaki kodla aynı olmalı.",
+                        "🔢 Doğrulama Kodu (SAS): $sas — Karşı cihaz ekranındaki kodla aynı olmalı.",
                         persist = false
                     )
                 } catch (e: Exception) {
@@ -785,6 +1138,7 @@ object BleSessionManager {
 
     @SuppressLint("MissingPermission")
     fun connectToDevice(device: BluetoothDevice) {
+        stopPeripheral(silent = true)
         resetWriteQueueAndProgress()
         assembler.reset()
         txSeq.set(0L)
@@ -1038,8 +1392,7 @@ object BleSessionManager {
                     )
                     return
                 }
-                val target = rxChar ?: characteristic
-                completeCurrentTransferFrameAndDrain(g, target)
+                completeCurrentTransferFrameAndDrain()
             }
 
             override fun onCharacteristicChanged(
@@ -1073,7 +1426,7 @@ object BleSessionManager {
             return false
         }
         val text = rawText.trim()
-        if (rxChar == null || gatt == null || text.isEmpty()) return false
+        if (!hasActiveTransport() || text.isEmpty()) return false
 
         return try {
             val seq = if (encryptEnabled) txSeq.incrementAndGet() else 0L
@@ -1128,10 +1481,10 @@ object BleSessionManager {
             )
             return
         }
-        if (rxChar == null || gatt == null) {
+        if (!hasActiveTransport()) {
             appendBubble(
                 BubbleType.SYS,
-                "Sistem: Dosya göndermek için önce bir cihaza bağlanın.",
+                "Sistem: Dosya göndermek için önce bir cihaza bağlanın veya yayın başlatın.",
                 persist = false
             )
             return

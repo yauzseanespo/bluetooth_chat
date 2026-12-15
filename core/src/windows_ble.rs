@@ -22,7 +22,8 @@ use windows::Storage::Streams::{DataReader, DataWriter};
 
 use crate::bluetooth::{BluetoothAdapter, BluetoothDevice};
 use crate::windows_ble_peripheral::{
-    att_payload_from_max_pdu, CHAT_RX_CHAR_UUID, CHAT_SERVICE_UUID, CHAT_TX_CHAR_UUID,
+    att_payload_from_max_pdu, CHAT_MANUFACTURER_ID, CHAT_MANUFACTURER_MAGIC, CHAT_RX_CHAR_UUID,
+    CHAT_SERVICE_UUID, CHAT_TX_CHAR_UUID,
 };
 
 type RxQueue = Arc<Mutex<VecDeque<Vec<u8>>>>;
@@ -30,6 +31,12 @@ type RxQueue = Arc<Mutex<VecDeque<Vec<u8>>>>;
 pub(crate) struct DiscoveredEntry {
     pub(crate) name: Option<String>,
     pub(crate) has_chat_service: bool,
+}
+
+/// Returns true when Manufacturer Specific Data matches `CHAT_MANUFACTURER_ID` (`0xFFFF`)
+/// and starts with `CHAT_MANUFACTURER_MAGIC` (`b"BCHT"`).
+pub(crate) fn has_chat_manufacturer_data(company_id: u16, payload: &[u8]) -> bool {
+    company_id == CHAT_MANUFACTURER_ID && payload.starts_with(CHAT_MANUFACTURER_MAGIC)
 }
 
 /// Formats a discovered Bluetooth Chat device name using the last 4 hex digits of `address`
@@ -174,18 +181,39 @@ impl WindowsBleAdapter {
                             .is_some_and(|uuids| {
                                 uuids.into_iter().any(|uuid| uuid == CHAT_SERVICE_UUID)
                             });
+                        let has_chat_mfg = adv
+                            .as_ref()
+                            .and_then(|a| a.ManufacturerData().ok())
+                            .is_some_and(|mfg_list| {
+                                mfg_list.into_iter().any(|item| {
+                                    let Ok(company_id) = item.CompanyId() else {
+                                        return false;
+                                    };
+                                    let Ok(buf) = item.Data() else {
+                                        return false;
+                                    };
+                                    let Ok(reader) = DataReader::FromBuffer(&buf) else {
+                                        return false;
+                                    };
+                                    let len = reader.UnconsumedBufferLength().unwrap_or(0) as usize;
+                                    let mut bytes = vec![0u8; len];
+                                    reader.ReadBytes(&mut bytes).is_ok()
+                                        && has_chat_manufacturer_data(company_id, &bytes)
+                                })
+                            });
+                        let is_chat_peer = has_chat_service || has_chat_mfg;
 
                         if let Ok(mut map) = discovered_clone.lock() {
                             map.entry(addr)
                                 .and_modify(|existing| {
-                                    existing.has_chat_service |= has_chat_service;
+                                    existing.has_chat_service |= is_chat_peer;
                                     if existing.name.is_none() && local_name.is_some() {
                                         existing.name = local_name.clone();
                                     }
                                 })
                                 .or_insert(DiscoveredEntry {
                                     name: local_name,
-                                    has_chat_service,
+                                    has_chat_service: is_chat_peer,
                                 });
                         }
                     }

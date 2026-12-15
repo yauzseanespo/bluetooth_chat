@@ -5,6 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use windows::core::{IInspectable, GUID};
+use windows::Devices::Bluetooth::Advertisement::{
+    BluetoothLEAdvertisementPublisher, BluetoothLEManufacturerData,
+};
 use windows::Devices::Bluetooth::{BluetoothAdapter as WinBluetoothAdapter, BluetoothError};
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristicProperties, GattCommunicationStatus, GattLocalCharacteristic,
@@ -19,11 +22,16 @@ pub const CHAT_SERVICE_UUID: GUID = GUID::from_u128(0x6E400001_B5A3_F393_E0A9_E5
 pub const CHAT_RX_CHAR_UUID: GUID = GUID::from_u128(0x6E400002_B5A3_F393_E0A9_E50E24DCCA9E);
 pub const CHAT_TX_CHAR_UUID: GUID = GUID::from_u128(0x6E400003_B5A3_F393_E0A9_E50E24DCCA9E);
 
+/// Manufacturer Specific Data Company ID (`0xFFFF` unassigned/testing) and 4-byte magic (`b"BCHT"`).
+pub const CHAT_MANUFACTURER_ID: u16 = 0xFFFF;
+pub const CHAT_MANUFACTURER_MAGIC: &[u8; 4] = b"BCHT";
+
 type WriteQueueItem = (GattWriteRequestedEventArgs, Deferral);
 
 #[derive(Default)]
 struct PeripheralState {
     provider: Option<GattServiceProvider>,
+    adv_publisher: Option<BluetoothLEAdvertisementPublisher>,
     rx_characteristic: Option<GattLocalCharacteristic>,
     tx_characteristic: Option<GattLocalCharacteristic>,
     write_token: Option<EventRegistrationToken>,
@@ -273,8 +281,19 @@ impl WindowsBlePeripheral {
             return Err(format!("StartAdvertisingWithParameters failed: {e}"));
         }
 
+        let adv_publisher = match Self::start_manufacturer_publisher() {
+            Ok(pub_inst) => Some(pub_inst),
+            Err(err) => {
+                println!(
+                    "[BLE Peripheral] Manufacturer Specific Data (0xFFFF/BCHT) yayını başlatılamadı (devam ediliyor): {err}"
+                );
+                None
+            }
+        };
+
         let mut guard = self.state.lock().map_err(|_| "Peripheral lock poisoned")?;
         guard.provider = Some(provider);
+        guard.adv_publisher = adv_publisher;
         guard.rx_characteristic = Some(rx_char);
         guard.tx_characteristic = Some(tx_char);
         guard.write_token = Some(write_token);
@@ -284,6 +303,40 @@ impl WindowsBlePeripheral {
         guard.advertising = true;
 
         Ok(())
+    }
+
+    fn start_manufacturer_publisher() -> Result<BluetoothLEAdvertisementPublisher, String> {
+        let writer = DataWriter::new().map_err(|e| format!("DataWriter::new failed: {e}"))?;
+        writer
+            .WriteBytes(CHAT_MANUFACTURER_MAGIC)
+            .map_err(|e| format!("DataWriter::WriteBytes failed: {e}"))?;
+        let buffer = writer
+            .DetachBuffer()
+            .map_err(|e| format!("DataWriter::DetachBuffer failed: {e}"))?;
+
+        let mfg_data = BluetoothLEManufacturerData::new()
+            .map_err(|e| format!("BluetoothLEManufacturerData::new failed: {e}"))?;
+        mfg_data
+            .SetCompanyId(CHAT_MANUFACTURER_ID)
+            .map_err(|e| format!("SetCompanyId failed: {e}"))?;
+        mfg_data
+            .SetData(&buffer)
+            .map_err(|e| format!("SetData failed: {e}"))?;
+
+        let publisher = BluetoothLEAdvertisementPublisher::new()
+            .map_err(|e| format!("BluetoothLEAdvertisementPublisher::new failed: {e}"))?;
+        publisher
+            .Advertisement()
+            .map_err(|e| format!("Advertisement() failed: {e}"))?
+            .ManufacturerData()
+            .map_err(|e| format!("ManufacturerData() failed: {e}"))?
+            .Append(&mfg_data)
+            .map_err(|e| format!("ManufacturerData::Append failed: {e}"))?;
+        publisher
+            .Start()
+            .map_err(|e| format!("BluetoothLEAdvertisementPublisher::Start failed: {e}"))?;
+
+        Ok(publisher)
     }
 
     /// Stops BLE peripheral advertising and clears active GATT provider handles.
@@ -297,6 +350,9 @@ impl WindowsBlePeripheral {
             let clients_token = guard.clients_token.take();
             if let (Some(ref tx_char), Some(token)) = (&guard.tx_characteristic, clients_token) {
                 let _ = tx_char.RemoveSubscribedClientsChanged(token);
+            }
+            if let Some(pub_inst) = guard.adv_publisher.take() {
+                let _ = pub_inst.Stop();
             }
             if let Some(ref provider) = guard.provider {
                 let _ = provider.StopAdvertising();

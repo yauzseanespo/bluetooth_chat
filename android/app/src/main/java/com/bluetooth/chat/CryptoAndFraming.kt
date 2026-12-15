@@ -12,6 +12,7 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -23,6 +24,8 @@ object CryptoAndFraming {
     const val PACKET_TYPE_ENCRYPTED_FILE: Byte = 0x03
     const val PACKET_TYPE_SIGNED_HANDSHAKE: Byte = 0x04
     const val MAX_TRANSFER_FILE_BYTES: Int = 14 * 1024
+    const val CHAT_MANUFACTURER_ID: Int = 0xFFFF
+    val CHAT_MANUFACTURER_MAGIC: ByteArray = "BCHT".toByteArray(Charsets.UTF_8)
     private const val FLAG_LAST_CHUNK: Byte = 0x01
     private val HANDSHAKE_DOMAIN = "btchat-hs-v1".toByteArray(Charsets.UTF_8)
     private val X25519_KDF_DOMAIN = "bluetooth_chat_x25519_v1".toByteArray(Charsets.UTF_8)
@@ -98,6 +101,21 @@ object CryptoAndFraming {
             else -> "$trimmed ($last4)"
         }
     }
+
+    fun hasChatManufacturerMagic(payload: ByteArray?): Boolean {
+        if (payload == null || payload.size < CHAT_MANUFACTURER_MAGIC.size) return false
+        for (i in CHAT_MANUFACTURER_MAGIC.indices) {
+            if (payload[i] != CHAT_MANUFACTURER_MAGIC[i]) return false
+        }
+        return true
+    }
+
+    fun matchesChatAdvertisement(
+        serviceUuids: List<UUID>?,
+        chatServiceUuid: UUID,
+        manufacturerPayload: ByteArray?
+    ): Boolean = (serviceUuids?.contains(chatServiceUuid) == true) ||
+        hasChatManufacturerMagic(manufacturerPayload)
 
     fun isSupportedImageFilename(filename: String): Boolean {
         val lower = filename.trim().lowercase(Locale.US)

@@ -506,11 +506,11 @@
           setHandshakeUi(false);
           advBtn.textContent = "Yayını Durdur (Peripheral)";
           advBtn.style.background = "var(--success)";
-          connStatus.textContent = "Peripheral yayında — Android bağlantısı bekleniyor...";
+          connStatus.textContent = "Peripheral yayında — karşı cihaz bağlantısı bekleniyor...";
           msgInput.disabled = false;
           sendBtn.disabled = false;
           updateFileButtonState();
-          addMsg("📡 BLE GATT Server yayını başlatıldı. Telefondan bağlandığınızda anahtar otomatik eşleşecek.", "sys");
+          addMsg("📡 BLE GATT Server yayını başlatıldı. Karşı cihazdan bağlandığınızda anahtar otomatik eşleşecek.", "sys");
         } else {
           await invoke("stop_peripheral");
           isAdvertising = false;
@@ -539,7 +539,7 @@
         const devices = await invoke("discover_devices", { useMock: mockModeEl.checked });
         deviceList.innerHTML = "";
         if (devices.length === 0) {
-          deviceList.innerHTML = '<div class="msg sys">Yakında Bluetooth Chat cihazı bulunamadı.</div>';
+          deviceList.innerHTML = '<div class="msg sys">Yakında Bluetooth Chat cihazı bulunamadı. Karşı cihazda Yayın (Peripheral) açık mı?</div>';
         } else {
           devices.forEach((dev) => {
             const item = document.createElement("div");
@@ -595,7 +595,7 @@
           sendBtn.disabled = true;
           fileBtn.disabled = true;
         } else {
-          connStatus.textContent = "Peripheral yayında — Android bağlantısı bekleniyor...";
+          connStatus.textContent = "Peripheral yayında — karşı cihaz bağlantısı bekleniyor...";
         }
         addMsg("Bağlantı kesildi.", "sys");
       } catch (err) {
@@ -677,7 +677,7 @@
           fileBtn.disabled = true;
           connStatus.textContent = "Bağlı cihaz yok";
         } else {
-          connStatus.textContent = "Peripheral yayında — Android bağlantısı bekleniyor...";
+          connStatus.textContent = "Peripheral yayında — karşı cihaz bağlantısı bekleniyor...";
         }
         addMsg("Bağlı BLE cihazının bağlantısı koptu.", "sys");
       }
@@ -687,14 +687,14 @@
           connStatus.textContent = "🚨 MITM UYARISI: Kimlik Anahtarı Değişti — Gönderim Engellendi!";
         } else if (isAdvertising && !selectedDevice) {
           const countText = st.peripheral_clients > 0 ? ` (${st.peripheral_clients} istemci)` : "";
-          connStatus.textContent = `🔒 Android bağlı${countText} — Şifreli Bağlantı Hazır`;
+          connStatus.textContent = `🔒 Karşı cihaz bağlı${countText} — Şifreli Bağlantı Hazır`;
         } else if (selectedDevice) {
           connStatus.textContent = `🔒 Şifreli Bağlantı: ${selectedDevice.name} (${selectedDevice.address})`;
         }
       } else if (handshakeAnnounced) {
         setHandshakeUi(false);
         if (isAdvertising && !selectedDevice) {
-          connStatus.textContent = "Peripheral yayında — Android bağlantısı bekleniyor...";
+          connStatus.textContent = "Peripheral yayında — karşı cihaz bağlantısı bekleniyor...";
           addMsg("İstemci bağlantısı kesildi, yeni el sıkışma bekleniyor.", "sys");
         }
       }
