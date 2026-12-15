@@ -74,6 +74,7 @@ object BleSessionManager {
     val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     private const val DEFAULT_MTU_PACKET_SIZE = 20
     private const val REQUESTED_BLE_MTU = 512
+    private const val CONNECT_GATT_DELAY_MS = 200L
     private const val LOG_TAG = "BtChatCrypto"
     private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
 
@@ -98,6 +99,7 @@ object BleSessionManager {
     @Volatile
     private var phase: ConnectionPhase = ConnectionPhase.IDLE
     private var mtuFallbackRunnable: Runnable? = null
+    private var pendingConnectRunnable: Runnable? = null
 
     private var gatt: BluetoothGatt? = null
     private var rxChar: BluetoothGattCharacteristic? = null
@@ -311,9 +313,15 @@ object BleSessionManager {
         mtuFallbackRunnable = null
     }
 
+    private fun cancelPendingConnectLocked() {
+        pendingConnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingConnectRunnable = null
+    }
+
     @SuppressLint("MissingPermission")
     fun disconnect(silent: Boolean) {
         synchronized(stateLock) {
+            cancelPendingConnectLocked()
             cancelMtuFallbackLocked()
             phase = ConnectionPhase.IDLE
         }
@@ -526,6 +534,7 @@ object BleSessionManager {
         disconnect(silent = true)
 
         synchronized(stateLock) {
+            cancelPendingConnectLocked()
             cancelMtuFallbackLocked()
             phase = ConnectionPhase.IDLE
         }
@@ -780,6 +789,7 @@ object BleSessionManager {
         isMitmBlocked = false
         negotiatedPacketSize = DEFAULT_MTU_PACKET_SIZE
         synchronized(stateLock) {
+            cancelPendingConnectLocked()
             cancelMtuFallbackLocked()
             phase = ConnectionPhase.IDLE
         }
@@ -1169,13 +1179,74 @@ object BleSessionManager {
         }
         gatt = null
         synchronized(stateLock) {
+            cancelPendingConnectLocked()
             cancelMtuFallbackLocked()
             phase = ConnectionPhase.CONNECTING
         }
-        gatt = device.connectGatt(appContext, false, object : BluetoothGattCallback() {
+
+        val gattCallback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
                 if (gatt !== g) return
-                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                val statusLabel = CryptoAndFraming.describeGattStatus(status)
+                val connLog = "[BLE-CONN] addr=${device.address} status=$statusLabel newState=$newState"
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    Log.d(LOG_TAG, connLog)
+                } else {
+                    Log.w(LOG_TAG, connLog)
+                }
+
+                if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    synchronized(stateLock) {
+                        cancelPendingConnectLocked()
+                        cancelMtuFallbackLocked()
+                        phase = ConnectionPhase.IDLE
+                    }
+                    resetWriteQueueAndProgress()
+                    assembler.reset()
+                    txSeq.set(0L)
+                    replayGuard.reset()
+                    sessionKey = null
+                    localKx = null
+                    rxChar = null
+                    txChar = null
+                    connectedDeviceAddress = null
+                    pendingPeerIdentityPub = null
+                    lastSasCode = null
+                    trustStatus = PeerTrustStatus.UNVERIFIED
+                    isMitmBlocked = false
+                    negotiatedPacketSize = DEFAULT_MTU_PACKET_SIZE
+                    try {
+                        g.close()
+                    } catch (_: Exception) {
+                    }
+                    if (gatt === g) {
+                        gatt = null
+                    }
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        statusText = "Bağlantı düştü: $statusLabel"
+                        appendBubble(
+                            BubbleType.SYS,
+                            "⚠️ BLE bağlantı hatası (${device.address}): $statusLabel (newState=$newState)",
+                            persist = false
+                        )
+                    } else {
+                        statusText = "Bağlantı kesildi ($statusLabel)"
+                        appendBubble(
+                            BubbleType.SYS,
+                            "Sistem: Bağlantı kesildi ($statusLabel).",
+                            persist = false
+                        )
+                    }
+                    peerFingerprint = "Karşı Parmak İzi: -"
+                    securityStatusText = "⏳ Otomatik X25519 el sıkışması bekleniyor"
+                    securityStatusColorHex = "#F59E0B"
+                    approveBtnVisible = false
+                    disconnectEnabled = false
+                    notifyUiState()
+                    return
+                }
+
+                if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
                     val shouldRequestMtu = synchronized(stateLock) {
                         if (phase != ConnectionPhase.CONNECTING) {
                             false
@@ -1232,39 +1303,6 @@ object BleSessionManager {
                             g.discoverServices()
                         }
                     }
-                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    synchronized(stateLock) {
-                        cancelMtuFallbackLocked()
-                        phase = ConnectionPhase.IDLE
-                    }
-                    resetWriteQueueAndProgress()
-                    assembler.reset()
-                    txSeq.set(0L)
-                    replayGuard.reset()
-                    sessionKey = null
-                    localKx = null
-                    rxChar = null
-                    txChar = null
-                    connectedDeviceAddress = null
-                    pendingPeerIdentityPub = null
-                    lastSasCode = null
-                    trustStatus = PeerTrustStatus.UNVERIFIED
-                    isMitmBlocked = false
-                    negotiatedPacketSize = DEFAULT_MTU_PACKET_SIZE
-                    try {
-                        g.close()
-                    } catch (_: Exception) {
-                    }
-                    if (gatt === g) {
-                        gatt = null
-                    }
-                    statusText = "Bağlantı kesildi"
-                    peerFingerprint = "Karşı Parmak İzi: -"
-                    securityStatusText = "⏳ Otomatik X25519 el sıkışması bekleniyor"
-                    securityStatusColorHex = "#F59E0B"
-                    approveBtnVisible = false
-                    disconnectEnabled = false
-                    notifyUiState()
                 }
             }
 
@@ -1413,7 +1451,32 @@ object BleSessionManager {
                     handleIncomingChunk(chunk)
                 }
             }
-        })
+        }
+
+        val connectTask = Runnable {
+            val shouldConnect = synchronized(stateLock) {
+                if (phase == ConnectionPhase.CONNECTING && connectedDeviceAddress == device.address) {
+                    pendingConnectRunnable = null
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldConnect) {
+                Log.d(LOG_TAG, "[BLE-CONN] connectGatt(TRANSPORT_LE) -> ${device.address}")
+                gatt = device.connectGatt(
+                    appContext,
+                    false,
+                    gattCallback,
+                    BluetoothDevice.TRANSPORT_LE
+                )
+            }
+        }
+        synchronized(stateLock) {
+            cancelPendingConnectLocked()
+            pendingConnectRunnable = connectTask
+            mainHandler.postDelayed(connectTask, CONNECT_GATT_DELAY_MS)
+        }
     }
 
     fun sendMessage(rawText: String): Boolean {

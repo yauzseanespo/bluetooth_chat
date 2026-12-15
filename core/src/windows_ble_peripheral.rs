@@ -26,6 +26,15 @@ pub const CHAT_TX_CHAR_UUID: GUID = GUID::from_u128(0x6E400003_B5A3_F393_E0A9_E5
 pub const CHAT_MANUFACTURER_ID: u16 = 0xFFFF;
 pub const CHAT_MANUFACTURER_MAGIC: &[u8; 4] = b"BCHT";
 
+/// Legacy BLE 4.x advertising PDU payload budget in bytes.
+pub(crate) const LEGACY_BLE_ADV_MAX_BYTES: usize = 31;
+
+/// Computes the serialized legacy BLE advertising PDU size for Manufacturer Specific Data:
+/// 3B Flags AD + 2B AD length/type + 2B Company ID + 4B magic = 11 bytes.
+pub(crate) fn manufacturer_adv_pdu_len() -> usize {
+    3 + 2 + 2 + CHAT_MANUFACTURER_MAGIC.len()
+}
+
 type WriteQueueItem = (GattWriteRequestedEventArgs, Deferral);
 
 #[derive(Default)]
@@ -128,6 +137,9 @@ impl WindowsBlePeripheral {
             )
             .map_err(|e| e.to_string())?;
         rx_params
+            .SetReadProtectionLevel(GattProtectionLevel::Plain)
+            .map_err(|e| e.to_string())?;
+        rx_params
             .SetWriteProtectionLevel(GattProtectionLevel::Plain)
             .map_err(|e| e.to_string())?;
 
@@ -211,6 +223,9 @@ impl WindowsBlePeripheral {
             .map_err(|e| e.to_string())?;
         tx_params
             .SetReadProtectionLevel(GattProtectionLevel::Plain)
+            .map_err(|e| e.to_string())?;
+        tx_params
+            .SetWriteProtectionLevel(GattProtectionLevel::Plain)
             .map_err(|e| e.to_string())?;
 
         let tx_result = service
@@ -302,10 +317,23 @@ impl WindowsBlePeripheral {
         guard.write_worker = Some(write_worker);
         guard.advertising = true;
 
+        println!(
+            "[BLE Peripheral] GATT Server aktif (IsConnectable=true, IsDiscoverable=true, Protection=Plain, Mfg=0xFFFF/BCHT {}/{}B)",
+            manufacturer_adv_pdu_len(),
+            LEGACY_BLE_ADV_MAX_BYTES
+        );
+
         Ok(())
     }
 
     fn start_manufacturer_publisher() -> Result<BluetoothLEAdvertisementPublisher, String> {
+        let pdu_len = manufacturer_adv_pdu_len();
+        if pdu_len > LEGACY_BLE_ADV_MAX_BYTES {
+            return Err(format!(
+                "Manufacturer advertising PDU ({pdu_len}B) exceeds legacy BLE limit ({LEGACY_BLE_ADV_MAX_BYTES}B)"
+            ));
+        }
+
         let writer = DataWriter::new().map_err(|e| format!("DataWriter::new failed: {e}"))?;
         writer
             .WriteBytes(CHAT_MANUFACTURER_MAGIC)
@@ -325,6 +353,8 @@ impl WindowsBlePeripheral {
 
         let publisher = BluetoothLEAdvertisementPublisher::new()
             .map_err(|e| format!("BluetoothLEAdvertisementPublisher::new failed: {e}"))?;
+        let _ = publisher.SetIsAnonymous(false);
+        let _ = publisher.SetUseExtendedAdvertisement(false);
         publisher
             .Advertisement()
             .map_err(|e| format!("Advertisement() failed: {e}"))?

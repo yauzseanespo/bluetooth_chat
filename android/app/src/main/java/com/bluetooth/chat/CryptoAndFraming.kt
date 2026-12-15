@@ -117,6 +117,18 @@ object CryptoAndFraming {
     ): Boolean = (serviceUuids?.contains(chatServiceUuid) == true) ||
         hasChatManufacturerMagic(manufacturerPayload)
 
+    fun describeGattStatus(status: Int): String = when (status) {
+        0 -> "GATT_SUCCESS (0)"
+        8 -> "GATT_CONN_TIMEOUT (8)"
+        19 -> "GATT_CONN_TERMINATE_PEER_USER (19)"
+        22 -> "GATT_CONN_TERMINATE_LOCAL_HOST (22)"
+        34 -> "GATT_CONN_LMP_TIMEOUT (34)"
+        62 -> "GATT_CONN_FAIL_ESTABLISH (62)"
+        133 -> "GATT_ERROR (133)"
+        257 -> "GATT_FAILURE (257)"
+        else -> "STATUS_$status ($status)"
+    }
+
     fun isSupportedImageFilename(filename: String): Boolean {
         val lower = filename.trim().lowercase(Locale.US)
         return lower.endsWith(".png") ||

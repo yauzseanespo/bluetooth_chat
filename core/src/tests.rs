@@ -754,10 +754,14 @@ fn windows_ble_service_uuid_filter_and_unnamed_fallback() {
 #[test]
 fn windows_ble_manufacturer_data_matching() {
     use crate::windows_ble::has_chat_manufacturer_data;
+    use crate::windows_ble_peripheral::{manufacturer_adv_pdu_len, LEGACY_BLE_ADV_MAX_BYTES};
 
     assert!(has_chat_manufacturer_data(0xFFFF, b"BCHT"));
     assert!(has_chat_manufacturer_data(0xFFFF, b"BCHT_extra"));
     assert!(!has_chat_manufacturer_data(0x004C, b"BCHT"));
     assert!(!has_chat_manufacturer_data(0xFFFF, b"NOPE"));
     assert!(!has_chat_manufacturer_data(0xFFFF, b"BCH"));
+
+    assert_eq!(manufacturer_adv_pdu_len(), 11);
+    assert!(manufacturer_adv_pdu_len() <= LEGACY_BLE_ADV_MAX_BYTES);
 }

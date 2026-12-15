@@ -341,4 +341,17 @@ class CryptoAndFramingTest {
         )
         assertFalse(CryptoAndFraming.matchesChatAdvertisement(null, chatUuid, null))
     }
+
+    @Test
+    fun gattStatusDescriptionMapping() {
+        assertEquals("GATT_SUCCESS (0)", CryptoAndFraming.describeGattStatus(0))
+        assertEquals("GATT_CONN_TIMEOUT (8)", CryptoAndFraming.describeGattStatus(8))
+        assertEquals("GATT_CONN_TERMINATE_PEER_USER (19)", CryptoAndFraming.describeGattStatus(19))
+        assertEquals("GATT_CONN_TERMINATE_LOCAL_HOST (22)", CryptoAndFraming.describeGattStatus(22))
+        assertEquals("GATT_CONN_LMP_TIMEOUT (34)", CryptoAndFraming.describeGattStatus(34))
+        assertEquals("GATT_CONN_FAIL_ESTABLISH (62)", CryptoAndFraming.describeGattStatus(62))
+        assertEquals("GATT_ERROR (133)", CryptoAndFraming.describeGattStatus(133))
+        assertEquals("GATT_FAILURE (257)", CryptoAndFraming.describeGattStatus(257))
+        assertEquals("STATUS_42 (42)", CryptoAndFraming.describeGattStatus(42))
+    }
 }
