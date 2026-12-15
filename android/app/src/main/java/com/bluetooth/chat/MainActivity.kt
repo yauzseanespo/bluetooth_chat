@@ -410,8 +410,7 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
         val chatServiceFilter = ScanFilter.Builder()
             .setServiceUuid(chatParcelUuid)
             .build()
-        val fallbackFilter = ScanFilter.Builder().build()
-        val filters = listOf(chatServiceFilter, fallbackFilter)
+        val filters = listOf(chatServiceFilter)
 
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
@@ -423,22 +422,12 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
                 val addr = dev.address ?: return
                 val hasChatService =
                     result.scanRecord?.serviceUuids?.contains(chatParcelUuid) == true
+                if (!hasChatService) return
                 val rawName = dev.name ?: result.scanRecord?.deviceName
 
-                val prevIsChat = discoveredDevices[addr]
-                if (prevIsChat == true) return
-                if (prevIsChat != null && !hasChatService) return
-
-                discoveredDevices[addr] = hasChatService
-                val label = if (hasChatService) {
-                    if (!rawName.isNullOrBlank()) {
-                        "⭐ Bluetooth Chat PC - $rawName ($addr)"
-                    } else {
-                        "⭐ PC - Bluetooth Chat ($addr)"
-                    }
-                } else {
-                    "${rawName ?: "İsimsiz BLE"} ($addr)"
-                }
+                if (discoveredDevices.containsKey(addr)) return
+                discoveredDevices[addr] = true
+                val label = "⭐ ${CryptoAndFraming.formatChatDeviceLabel(rawName, addr)}"
 
                 mainHandler.post {
                     deviceButtons.remove(addr)?.let { existing ->
@@ -447,28 +436,17 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
                     val btn = Button(this@MainActivity).apply {
                         text = label
                         isAllCaps = false
-                        if (hasChatService) {
-                            setBackgroundColor(Color.parseColor("#2563EB"))
-                            setTextColor(Color.WHITE)
-                        }
+                        setBackgroundColor(Color.parseColor("#2563EB"))
+                        setTextColor(Color.WHITE)
                         setOnClickListener {
-                            try {
-                                this@MainActivity.activeScanCallback?.let { cb ->
-                                    scanner.stopScan(cb)
-                                }
-                            } catch (_: Exception) {
-                            }
+                            stopActiveScan()
                             scanBtn.isEnabled = true
                             scanBtn.text = "BLE Tara (10s)"
                             BleSessionManager.connectToDevice(dev)
                         }
                     }
                     deviceButtons[addr] = btn
-                    if (hasChatService) {
-                        deviceListLayout.addView(btn, 0)
-                    } else {
-                        deviceListLayout.addView(btn)
-                    }
+                    deviceListLayout.addView(btn, 0)
                 }
             }
         }
@@ -476,12 +454,20 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
         activeScanCallback = callback
         scanner.startScan(filters, settings, callback)
         mainHandler.postDelayed({
-            try {
-                scanner.stopScan(callback)
-            } catch (_: Exception) {
+            if (activeScanCallback === callback) {
+                stopActiveScan()
+                scanBtn.isEnabled = true
+                scanBtn.text = "BLE Tara (10s)"
+                if (discoveredDevices.isEmpty() && deviceListLayout.childCount == 0) {
+                    val emptyHint = TextView(this@MainActivity).apply {
+                        text = "Bluetooth Chat cihazı bulunamadı. PC'de 'Yayın Başlat (Peripheral)' açık mı?"
+                        textSize = 13f
+                        setTextColor(Color.parseColor("#94A3B8"))
+                        setPadding(8, 12, 8, 12)
+                    }
+                    deviceListLayout.addView(emptyHint)
+                }
             }
-            scanBtn.isEnabled = true
-            scanBtn.text = "BLE Tara (10s)"
         }, SCAN_DURATION_MS)
     }
 

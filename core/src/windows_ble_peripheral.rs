@@ -251,6 +251,9 @@ impl WindowsBlePeripheral {
             ))
             .ok();
 
+        // IsConnectable(true) + IsDiscoverable(true) instructs WinRT GattServiceProvider
+        // to advertise CHAT_SERVICE_UUID (6E400001-B5A3-F393-E0A9-E50E24DCCA9E) in the BLE
+        // advertising PDU without suppressing the service UUID with custom overrides.
         let adv_params =
             GattServiceProviderAdvertisingParameters::new().map_err(|e| e.to_string())?;
         adv_params.SetIsConnectable(true).map_err(|e| e.to_string())?;

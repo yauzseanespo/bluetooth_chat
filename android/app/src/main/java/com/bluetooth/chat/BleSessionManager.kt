@@ -537,7 +537,6 @@ object BleSessionManager {
                 if (alreadyActive) {
                     val msg = "[DBG-HS] Tekrarlanan el sıkışma paketi yoksayıldı (oturum zaten aktif)."
                     Log.d(LOG_TAG, msg)
-                    appendBubble(BubbleType.SYS, msg, persist = false)
                     return
                 }
 
@@ -573,7 +572,6 @@ object BleSessionManager {
 
                     val dbgKey = "[DBG-KEY] AES-256 key[0..8]=${CryptoAndFraming.first8Hex(key)} (proto=0x04, mtu=${negotiatedPacketSize}B)"
                     Log.d(LOG_TAG, dbgKey)
-                    appendBubble(BubbleType.SYS, dbgKey, persist = false)
 
                     when (trust) {
                         PeerTrustStatus.TRUSTED -> {
@@ -642,7 +640,6 @@ object BleSessionManager {
                 if (alreadyActive) {
                     val msg = "[DBG-HS] Tekrarlanan el sıkışma paketi yoksayıldı (oturum zaten aktif)."
                     Log.d(LOG_TAG, msg)
-                    appendBubble(BubbleType.SYS, msg, persist = false)
                     return
                 }
                 val pcPubKey = full.copyOfRange(1, 33)
@@ -669,7 +666,6 @@ object BleSessionManager {
                     if (!accepted) return
                     val dbgKey = "[DBG-KEY] AES-256 key[0..8]=${CryptoAndFraming.first8Hex(key)} (proto=0x01, mtu=${negotiatedPacketSize}B)"
                     Log.d(LOG_TAG, dbgKey)
-                    appendBubble(BubbleType.SYS, dbgKey, persist = false)
                     securityStatusText = "⚠️ İmzasız 0x01 El Sıkışma | SAS: $sas"
                     securityStatusColorHex = "#F59E0B"
                     approveBtnVisible = false
@@ -713,7 +709,6 @@ object BleSessionManager {
                 }
                 val dbgRx = "[DBG-RX] recv_len=${full.size} first8=${CryptoAndFraming.first8Hex(full)} last8=${CryptoAndFraming.last8Hex(full)}"
                 Log.d(LOG_TAG, dbgRx)
-                appendBubble(BubbleType.SYS, dbgRx, persist = false)
                 val encPayload = full.copyOfRange(1, full.size)
                 try {
                     val plain = String(
@@ -1096,7 +1091,6 @@ object BleSessionManager {
 
             val dbgTx = "[DBG-TX] sent_len=${payload.size} first8=${CryptoAndFraming.first8Hex(payload)} last8=${CryptoAndFraming.last8Hex(payload)} seq=$seq mtu=$negotiatedPacketSize"
             Log.d(LOG_TAG, dbgTx)
-            appendBubble(BubbleType.SYS, dbgTx, persist = false)
 
             val frames = CryptoAndFraming.chunkMessage(payload, negotiatedPacketSize)
             enqueueFrames(frames)

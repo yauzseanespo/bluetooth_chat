@@ -539,7 +539,7 @@
         const devices = await invoke("discover_devices", { useMock: mockModeEl.checked });
         deviceList.innerHTML = "";
         if (devices.length === 0) {
-          deviceList.innerHTML = '<div class="msg sys">Yakında BLE cihazı bulunamadı.</div>';
+          deviceList.innerHTML = '<div class="msg sys">Yakında Bluetooth Chat cihazı bulunamadı.</div>';
         } else {
           devices.forEach((dev) => {
             const item = document.createElement("div");
@@ -653,16 +653,13 @@
       const text = msgInput.value.trim();
       if (!text || (!selectedDevice && !isAdvertising)) return;
       try {
-        const dbg = await invoke("send_message", {
+        await invoke("send_message", {
           message: text,
           encrypted: encryptModeEl.checked,
           useMock: mockModeEl.checked
         });
         msgInput.value = "";
         addMsg(text, "sent");
-        if (typeof dbg === "string" && dbg.length > 0) {
-          addMsg(dbg, "sys");
-        }
       } catch (err) {
         addMsg(`Gönderme hatası: ${err}`, "sys");
       }

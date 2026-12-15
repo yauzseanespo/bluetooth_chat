@@ -88,6 +88,17 @@ object CryptoAndFraming {
         return if (finalName.isEmpty()) "file.bin" else finalName
     }
 
+    fun formatChatDeviceLabel(rawName: String?, address: String): String {
+        val hexChars = address.filter { it.isLetterOrDigit() }.uppercase(Locale.US)
+        val last4 = if (hexChars.isEmpty()) "BLE" else hexChars.takeLast(4)
+        val trimmed = rawName?.trim()
+        return when {
+            trimmed.isNullOrEmpty() -> "Bluetooth Chat ($last4)"
+            trimmed.endsWith("($last4)") -> trimmed
+            else -> "$trimmed ($last4)"
+        }
+    }
+
     fun isSupportedImageFilename(filename: String): Boolean {
         val lower = filename.trim().lowercase(Locale.US)
         return lower.endsWith(".png") ||

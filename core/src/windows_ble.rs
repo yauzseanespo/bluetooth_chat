@@ -27,9 +27,54 @@ use crate::windows_ble_peripheral::{
 
 type RxQueue = Arc<Mutex<VecDeque<Vec<u8>>>>;
 
-struct DiscoveredEntry {
-    name: Option<String>,
-    has_chat_service: bool,
+pub(crate) struct DiscoveredEntry {
+    pub(crate) name: Option<String>,
+    pub(crate) has_chat_service: bool,
+}
+
+/// Formats a discovered Bluetooth Chat device name using the last 4 hex digits of `address`
+/// as a stable suffix, falling back to `"Bluetooth Chat (<last4>)"` when `local_name` is empty.
+pub(crate) fn format_chat_device_name(local_name: Option<&str>, address: &str) -> String {
+    let hex: String = address
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let last4 = if hex.is_empty() {
+        "BLE"
+    } else {
+        let start = hex.len().saturating_sub(4);
+        &hex[start..]
+    };
+
+    match local_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(trimmed) => {
+            if trimmed.contains(&format!("({last4})")) {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed} ({last4})")
+            }
+        }
+        None => format!("Bluetooth Chat ({last4})"),
+    }
+}
+
+/// Filters merged BLE advertisement entries to only devices advertising `CHAT_SERVICE_UUID`
+/// and formats their display names cleanly.
+pub(crate) fn filter_and_format_discovered(
+    discovered: &HashMap<u64, DiscoveredEntry>,
+) -> Vec<BluetoothDevice> {
+    let mut devices: Vec<BluetoothDevice> = discovered
+        .iter()
+        .filter(|(_, entry)| entry.has_chat_service)
+        .map(|(&addr, entry)| {
+            let address = WindowsBleAdapter::format_address(addr);
+            let name = format_chat_device_name(entry.name.as_deref(), &address);
+            BluetoothDevice { name, address }
+        })
+        .collect();
+    devices.sort_by(|a, b| a.address.cmp(&b.address));
+    devices
 }
 
 struct ConnectionState {
@@ -165,33 +210,7 @@ impl WindowsBleAdapter {
         let _ = watcher.RemoveReceived(token);
 
         let map = discovered.lock().unwrap();
-        let mut entries: Vec<(bool, BluetoothDevice)> = map
-            .iter()
-            .map(|(&addr, entry)| {
-                let name = if entry.has_chat_service {
-                    match &entry.name {
-                        Some(n) => format!("{n} (Bluetooth Chat)"),
-                        None => "Bluetooth Chat PC/Peer".to_string(),
-                    }
-                } else {
-                    entry
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| "Unknown BLE Device".to_string())
-                };
-                (
-                    entry.has_chat_service,
-                    BluetoothDevice {
-                        name,
-                        address: Self::format_address(addr),
-                    },
-                )
-            })
-            .collect();
-        entries.sort_by(|(a_chat, a_dev), (b_chat, b_dev)| {
-            b_chat.cmp(a_chat).then_with(|| a_dev.address.cmp(&b_dev.address))
-        });
-        entries.into_iter().map(|(_, dev)| dev).collect()
+        filter_and_format_discovered(&map)
     }
 
     fn cleanup_state(state: &mut ConnectionState) {

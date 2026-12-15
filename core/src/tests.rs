@@ -680,3 +680,72 @@ fn cross_language_x25519_and_0x02_aes_gcm_wire_vector() {
         "020000000000000001333333333333333333333333a247904e6adacf07d88dbe45af9442975b22b60d913f672a10e7eda5c4aab8ad54"
     );
 }
+
+#[cfg(all(target_os = "windows", any(feature = "btle", feature = "classic")))]
+#[test]
+fn windows_ble_service_uuid_filter_and_unnamed_fallback() {
+    use std::collections::HashMap;
+
+    use crate::windows_ble::{
+        filter_and_format_discovered, format_chat_device_name, DiscoveredEntry,
+    };
+
+    assert_eq!(
+        format_chat_device_name(None, "AA:BB:CC:DD:EE:FF"),
+        "Bluetooth Chat (EEFF)"
+    );
+    assert_eq!(
+        format_chat_device_name(Some("   "), "11:22:33:44:AB:CD"),
+        "Bluetooth Chat (ABCD)"
+    );
+    assert_eq!(
+        format_chat_device_name(Some("My-PC"), "AA:BB:CC:DD:EE:FF"),
+        "My-PC (EEFF)"
+    );
+    assert_eq!(
+        format_chat_device_name(Some("My-PC (EEFF)"), "AA:BB:CC:DD:EE:FF"),
+        "My-PC (EEFF)"
+    );
+    assert_eq!(format_chat_device_name(None, ""), "Bluetooth Chat (BLE)");
+
+    let mut discovered = HashMap::new();
+    // Unrelated BLE device (even with a name) must be filtered out
+    discovered.insert(
+        0x112233445566,
+        DiscoveredEntry {
+            name: Some("Random Earbuds".to_string()),
+            has_chat_service: false,
+        },
+    );
+    // Unrelated unnamed BLE device must be filtered out
+    discovered.insert(
+        0x001122334455,
+        DiscoveredEntry {
+            name: None,
+            has_chat_service: false,
+        },
+    );
+    // Matching Bluetooth Chat device without LocalName keeps fallback label
+    discovered.insert(
+        0xAABBCCDDEEFF,
+        DiscoveredEntry {
+            name: None,
+            has_chat_service: true,
+        },
+    );
+    // Matching Bluetooth Chat device with LocalName preserves name + last4
+    discovered.insert(
+        0x11223344ABCD,
+        DiscoveredEntry {
+            name: Some("Pixel-8".to_string()),
+            has_chat_service: true,
+        },
+    );
+
+    let filtered = filter_and_format_discovered(&discovered);
+    assert_eq!(filtered.len(), 2);
+    assert_eq!(filtered[0].address, "11:22:33:44:AB:CD");
+    assert_eq!(filtered[0].name, "Pixel-8 (ABCD)");
+    assert_eq!(filtered[1].address, "AA:BB:CC:DD:EE:FF");
+    assert_eq!(filtered[1].name, "Bluetooth Chat (EEFF)");
+}

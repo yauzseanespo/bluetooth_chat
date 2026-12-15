@@ -284,4 +284,24 @@ class CryptoAndFramingTest {
         )
         assertEquals("Merhaba BLE 2026!", String(plaintext, Charsets.UTF_8))
     }
+
+    @Test
+    fun chatDeviceLabelFallbackFormatting() {
+        assertEquals(
+            "Bluetooth Chat (EEFF)",
+            CryptoAndFraming.formatChatDeviceLabel(null, "AA:BB:CC:DD:EE:FF")
+        )
+        assertEquals(
+            "Bluetooth Chat (ABCD)",
+            CryptoAndFraming.formatChatDeviceLabel("   ", "11:22:33:44:ab:cd")
+        )
+        assertEquals(
+            "Desktop-PC (EEFF)",
+            CryptoAndFraming.formatChatDeviceLabel("Desktop-PC", "AA:BB:CC:DD:EE:FF")
+        )
+        assertEquals(
+            "Bluetooth Chat (EEFF)",
+            CryptoAndFraming.formatChatDeviceLabel("Bluetooth Chat (EEFF)", "AA:BB:CC:DD:EE:FF")
+        )
+    }
 }

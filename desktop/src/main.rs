@@ -275,24 +275,19 @@ fn bytes_hex_suffix(bytes: &[u8], n: usize) -> String {
         .collect()
 }
 
-fn maybe_log_dbg_key(
-    state: &AppState,
-    was_ready: bool,
-    proto: &str,
-    use_mock: bool,
-) -> Option<String> {
+fn maybe_log_dbg_key(state: &AppState, was_ready: bool, proto: &str, use_mock: bool) {
     if was_ready || !state.handshake_ready.lock().map(|g| *g).unwrap_or(false) {
-        return None;
+        return;
     }
-    let key = state.session_key.lock().ok()?;
-    let line = format!(
-        "[DBG-KEY] AES-256 key[0..8]={} (proto={}, mtu={}B)",
-        bytes_hex_prefix(key.as_slice(), 8),
-        proto,
-        state.active_mtu(use_mock)
-    );
-    eprintln!("{line}");
-    Some(line)
+    if let Ok(key) = state.session_key.lock() {
+        let line = format!(
+            "[DBG-KEY] AES-256 key[0..8]={} (proto={}, mtu={}B)",
+            bytes_hex_prefix(key.as_slice(), 8),
+            proto,
+            state.active_mtu(use_mock)
+        );
+        println!("{line}");
+    }
 }
 
 fn check_send_allowed(
@@ -791,7 +786,7 @@ async fn connect_device(
                         return Err(err_msg);
                     }
                     SignedHandshakeOutcome::Accepted { reply_packet, .. } => {
-                        let _ = maybe_log_dbg_key(&state, was_ready, "0x04", use_mock);
+                        maybe_log_dbg_key(&state, was_ready, "0x04", use_mock);
                         if let Some(reply_pkt) = reply_packet {
                             send_framed_payload(&reply_pkt, use_mock, &state).await?;
                         }
@@ -800,7 +795,7 @@ async fn connect_device(
             }
             Ok(DecodedPacket::Handshake(peer_pub)) => {
                 if let Some(reply_pkt) = state.process_legacy_handshake(peer_pub)? {
-                    let _ = maybe_log_dbg_key(&state, was_ready, "0x01", use_mock);
+                    maybe_log_dbg_key(&state, was_ready, "0x01", use_mock);
                     send_framed_payload(&reply_pkt, use_mock, &state).await?;
                 }
             }
@@ -846,7 +841,7 @@ async fn send_message(
     encrypted: bool,
     use_mock: bool,
     state: tauri::State<'_, AppState>,
-) -> Result<String, String> {
+) -> Result<(), String> {
     state.encrypt_enabled.store(encrypted, Ordering::SeqCst);
     let (seq_num, payload) = if encrypted {
         state.ensure_handshake_ready()?;
@@ -873,11 +868,11 @@ async fn send_message(
         seq_num,
         state.active_mtu(use_mock)
     );
-    eprintln!("{dbg_line}");
+    println!("{dbg_line}");
     let _ = state
         .history
         .append(ChatHistoryEntry::text_message("sent", message));
-    Ok(dbg_line)
+    Ok(())
 }
 
 #[tauri::command]
@@ -1028,9 +1023,7 @@ async fn drain_incoming_ble(
                         outcome.messages.push(warning);
                     }
                     SignedHandshakeOutcome::Accepted { reply_packet, .. } => {
-                        if let Some(dbg_key) = maybe_log_dbg_key(state, was_ready, "0x04", use_mock) {
-                            outcome.messages.push(dbg_key);
-                        }
+                        maybe_log_dbg_key(state, was_ready, "0x04", use_mock);
                         if let Some(reply_pkt) = reply_packet {
                             pending_replies.push(reply_pkt);
                         }
@@ -1040,9 +1033,7 @@ async fn drain_incoming_ble(
             Ok(DecodedPacket::Handshake(peer_pub)) => {
                 let was_ready = state.handshake_ready.lock().map(|g| *g).unwrap_or(false);
                 if let Some(reply_pkt) = state.process_legacy_handshake(peer_pub)? {
-                    if let Some(dbg_key) = maybe_log_dbg_key(state, was_ready, "0x01", use_mock) {
-                        outcome.messages.push(dbg_key);
-                    }
+                    maybe_log_dbg_key(state, was_ready, "0x01", use_mock);
                     pending_replies.push(reply_pkt);
                 }
             }
@@ -1070,8 +1061,7 @@ async fn drain_incoming_ble(
                     bytes_hex_suffix(&bytes, 8),
                     seq
                 );
-                eprintln!("{dbg_rx}");
-                outcome.messages.push(dbg_rx);
+                println!("{dbg_rx}");
                 let key = *state
                     .session_key
                     .lock()
