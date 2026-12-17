@@ -3,6 +3,7 @@ package com.bluetooth.chat
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
@@ -18,6 +19,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelUuid
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -38,13 +40,22 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
         ADVERTISE
     }
 
+    private data class DiscoveredEntry(
+        val device: BluetoothDevice,
+        val address: String,
+        val rawName: String?,
+        val isChatAdvertisement: Boolean,
+        val isConnectable: Boolean
+    )
+
     private var bluetoothAdapter: BluetoothAdapter? = null
-    private val discoveredDevices = linkedMapOf<String, Boolean>() // address -> isChatPeer
-    private val deviceButtons = mutableMapOf<String, Button>()
+    private val discoveredDevices = linkedMapOf<String, DiscoveredEntry>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeScanCallback: ScanCallback? = null
     private var suppressSwitchListener = false
     private var isCurrentlyAdvertising = false
+    @Volatile
+    private var showAllConnectable = false
     private var pendingPermAction: PendingPermAction? = null
 
     private lateinit var statusText: TextView
@@ -53,6 +64,7 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
     private lateinit var securityStatusText: TextView
     private lateinit var approveBtn: Button
     private lateinit var encryptSwitch: CheckBox
+    private lateinit var showAllConnectableSwitch: CheckBox
     private lateinit var deviceListLayout: LinearLayout
     private lateinit var chatContainer: LinearLayout
     private lateinit var logScroll: ScrollView
@@ -191,6 +203,23 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
         actionRow2.addView(advertiseBtn)
         actionRow2.addView(clearHistoryBtn)
 
+        showAllConnectableSwitch = CheckBox(this).apply {
+            text = "Tüm bağlanılabilir BLE cihazları"
+            isChecked = false
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setOnCheckedChangeListener { _, checked ->
+                showAllConnectable = checked
+                renderDiscoveredDevices()
+                BleSessionManager.appendSystemMessage(
+                    if (checked) {
+                        "Sistem: İsimsiz bağlanılabilir BLE cihazları da gösteriliyor."
+                    } else {
+                        "Sistem: Yalnızca Bluetooth Chat ve isimli bağlanılabilir BLE cihazları gösteriliyor."
+                    }
+                )
+            }
+        }
+
         deviceListLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -263,6 +292,7 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
         root.addView(encryptSwitch)
         root.addView(actionRow)
         root.addView(actionRow2)
+        root.addView(showAllConnectableSwitch)
         root.addView(deviceScroll)
         root.addView(logScroll)
         root.addView(transferProgressText)
@@ -454,6 +484,64 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
         }
     }
 
+    private fun renderDiscoveredDevices() {
+        deviceListLayout.removeAllViews()
+        val categorized = discoveredDevices.values.mapNotNull { entry ->
+            val category = CryptoAndFraming.classifyScanResult(
+                isConnectable = entry.isConnectable,
+                isChatAdvertisement = entry.isChatAdvertisement,
+                name = entry.rawName,
+                showAllConnectable = showAllConnectable
+            )
+            if (category == ScanDeviceCategory.HIDDEN) null else (category to entry)
+        }.sortedBy { (category, _) ->
+            when (category) {
+                ScanDeviceCategory.CHAT -> 0
+                ScanDeviceCategory.NAMED -> 1
+                ScanDeviceCategory.OTHER -> 2
+                ScanDeviceCategory.HIDDEN -> 3
+            }
+        }
+
+        for ((category, entry) in categorized) {
+            val label = CryptoAndFraming.formatConnectableDeviceLabel(
+                category = category,
+                rawName = entry.rawName,
+                address = entry.address
+            )
+            val btn = Button(this@MainActivity).apply {
+                text = label
+                isAllCaps = false
+                when (category) {
+                    ScanDeviceCategory.CHAT -> {
+                        setBackgroundColor(Color.parseColor("#2563EB"))
+                        setTextColor(Color.WHITE)
+                    }
+                    ScanDeviceCategory.NAMED -> {
+                        setBackgroundColor(Color.parseColor("#334155"))
+                        setTextColor(Color.WHITE)
+                    }
+                    ScanDeviceCategory.OTHER -> {
+                        setBackgroundColor(Color.parseColor("#1E293B"))
+                        setTextColor(Color.parseColor("#CBD5E1"))
+                    }
+                    ScanDeviceCategory.HIDDEN -> Unit
+                }
+                setOnClickListener {
+                    stopActiveScan()
+                    scanBtn.isEnabled = true
+                    scanBtn.text = "BLE Tara (10s)"
+                    Log.d(
+                        "BtChatScan",
+                        "Connecting to ${entry.address} (category=$category, isConnectable=${entry.isConnectable})"
+                    )
+                    BleSessionManager.connectToDevice(entry.device, entry.rawName)
+                }
+            }
+            deviceListLayout.addView(btn)
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun startBleScan() {
         val scanner = bluetoothAdapter?.bluetoothLeScanner
@@ -462,56 +550,63 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
             return
         }
         discoveredDevices.clear()
-        deviceButtons.clear()
         deviceListLayout.removeAllViews()
         scanBtn.isEnabled = false
         scanBtn.text = "Taranıyor (10s)..."
 
+        val chatParcelUuid = ParcelUuid(BleSessionManager.CHAT_SERVICE_UUID)
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
 
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
+                if (!result.isConnectable) return
                 val dev = result.device ?: return
                 val addr = dev.address ?: return
                 val serviceUuids = result.scanRecord?.serviceUuids?.map { it.uuid }
                 val mfgBytes = result.scanRecord?.getManufacturerSpecificData(
                     CryptoAndFraming.CHAT_MANUFACTURER_ID
                 )
-                if (!CryptoAndFraming.matchesChatAdvertisement(
-                        serviceUuids,
-                        BleSessionManager.CHAT_SERVICE_UUID,
-                        mfgBytes
-                    )
-                ) {
-                    return
-                }
+                val serviceDataBytes = result.scanRecord?.getServiceData(chatParcelUuid)
+                val isChatAdv = CryptoAndFraming.matchesChatAdvertisement(
+                    serviceUuids,
+                    BleSessionManager.CHAT_SERVICE_UUID,
+                    mfgBytes,
+                    serviceDataBytes
+                )
                 val rawName = dev.name ?: result.scanRecord?.deviceName
 
-                if (discoveredDevices.containsKey(addr)) return
-                discoveredDevices[addr] = true
-                val label = "⭐ ${CryptoAndFraming.formatChatDeviceLabel(rawName, addr)}"
-
                 mainHandler.post {
-                    deviceButtons.remove(addr)?.let { existing ->
-                        deviceListLayout.removeView(existing)
+                    val existing = discoveredDevices[addr]
+                    val mergedChat = (existing?.isChatAdvertisement == true) || isChatAdv
+                    val mergedName = if (!rawName.isNullOrBlank()) rawName else existing?.rawName
+                    val entry = DiscoveredEntry(
+                        device = dev,
+                        address = addr,
+                        rawName = mergedName,
+                        isChatAdvertisement = mergedChat,
+                        isConnectable = true
+                    )
+                    val prevCategory = existing?.let {
+                        CryptoAndFraming.classifyScanResult(
+                            isConnectable = it.isConnectable,
+                            isChatAdvertisement = it.isChatAdvertisement,
+                            name = it.rawName,
+                            showAllConnectable = showAllConnectable
+                        )
                     }
-                    val btn = Button(this@MainActivity).apply {
-                        text = label
-                        isAllCaps = false
-                        setBackgroundColor(Color.parseColor("#2563EB"))
-                        setTextColor(Color.WHITE)
-                        setOnClickListener {
-                            stopActiveScan()
-                            scanBtn.isEnabled = true
-                            scanBtn.text = "BLE Tara (10s)"
-                            Log.d("BtChatScan", "Connecting to $addr (isConnectable=${result.isConnectable})")
-                            BleSessionManager.connectToDevice(dev)
-                        }
+                    val newCategory = CryptoAndFraming.classifyScanResult(
+                        isConnectable = entry.isConnectable,
+                        isChatAdvertisement = entry.isChatAdvertisement,
+                        name = entry.rawName,
+                        showAllConnectable = showAllConnectable
+                    )
+                    discoveredDevices[addr] = entry
+                    val nameImproved = existing?.rawName.isNullOrBlank() && !mergedName.isNullOrBlank()
+                    if (existing == null || prevCategory != newCategory || nameImproved) {
+                        renderDiscoveredDevices()
                     }
-                    deviceButtons[addr] = btn
-                    deviceListLayout.addView(btn, 0)
                 }
             }
         }
@@ -523,9 +618,9 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener {
                 stopActiveScan()
                 scanBtn.isEnabled = true
                 scanBtn.text = "BLE Tara (10s)"
-                if (discoveredDevices.isEmpty() && deviceListLayout.childCount == 0) {
+                if (deviceListLayout.childCount == 0) {
                     val emptyHint = TextView(this@MainActivity).apply {
-                        text = "Bluetooth Chat cihazı bulunamadı. Karşı cihazda Yayın (Peripheral) açık mı?"
+                        text = "Bağlanılabilir cihaz bulunamadı. Karşı cihazda Yayın (Peripheral) açık mı? PC kendi bilgisayar adıyla listelenebilir."
                         textSize = 13f
                         setTextColor(Color.parseColor("#94A3B8"))
                         setPadding(8, 12, 8, 12)

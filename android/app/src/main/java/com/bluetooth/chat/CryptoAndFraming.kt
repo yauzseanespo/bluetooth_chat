@@ -91,15 +91,42 @@ object CryptoAndFraming {
         return if (finalName.isEmpty()) "file.bin" else finalName
     }
 
-    fun formatChatDeviceLabel(rawName: String?, address: String): String {
+    fun addressLast4(address: String): String {
         val hexChars = address.filter { it.isLetterOrDigit() }.uppercase(Locale.US)
-        val last4 = if (hexChars.isEmpty()) "BLE" else hexChars.takeLast(4)
+        return if (hexChars.isEmpty()) "BLE" else hexChars.takeLast(4)
+    }
+
+    fun formatChatDeviceLabel(rawName: String?, address: String): String {
+        val last4 = addressLast4(address)
         val trimmed = rawName?.trim()
         return when {
             trimmed.isNullOrEmpty() -> "Bluetooth Chat ($last4)"
             trimmed.endsWith("($last4)") -> trimmed
             else -> "$trimmed ($last4)"
         }
+    }
+
+    fun classifyScanResult(
+        isConnectable: Boolean,
+        isChatAdvertisement: Boolean,
+        name: String?,
+        showAllConnectable: Boolean
+    ): ScanDeviceCategory {
+        if (!isConnectable) return ScanDeviceCategory.HIDDEN
+        if (isChatAdvertisement) return ScanDeviceCategory.CHAT
+        if (!name.isNullOrBlank()) return ScanDeviceCategory.NAMED
+        return if (showAllConnectable) ScanDeviceCategory.OTHER else ScanDeviceCategory.HIDDEN
+    }
+
+    fun formatConnectableDeviceLabel(
+        category: ScanDeviceCategory,
+        rawName: String?,
+        address: String
+    ): String = when (category) {
+        ScanDeviceCategory.CHAT -> "⭐ ${formatChatDeviceLabel(rawName, address)}"
+        ScanDeviceCategory.NAMED -> "🖥️ ${formatChatDeviceLabel(rawName, address)}"
+        ScanDeviceCategory.OTHER -> "BLE Cihazı (${addressLast4(address)})"
+        ScanDeviceCategory.HIDDEN -> ""
     }
 
     fun hasChatManufacturerMagic(payload: ByteArray?): Boolean {
@@ -113,9 +140,11 @@ object CryptoAndFraming {
     fun matchesChatAdvertisement(
         serviceUuids: List<UUID>?,
         chatServiceUuid: UUID,
-        manufacturerPayload: ByteArray?
+        manufacturerPayload: ByteArray?,
+        serviceDataPayload: ByteArray? = null
     ): Boolean = (serviceUuids?.contains(chatServiceUuid) == true) ||
-        hasChatManufacturerMagic(manufacturerPayload)
+        hasChatManufacturerMagic(manufacturerPayload) ||
+        hasChatManufacturerMagic(serviceDataPayload)
 
     fun describeGattStatus(status: Int): String = when (status) {
         0 -> "GATT_SUCCESS (0)"
@@ -127,6 +156,52 @@ object CryptoAndFraming {
         133 -> "GATT_ERROR (133)"
         257 -> "GATT_FAILURE (257)"
         else -> "STATUS_$status ($status)"
+    }
+
+    fun formatServiceUuids(uuids: List<String>): String =
+        if (uuids.isEmpty()) "(yok)" else uuids.joinToString(", ")
+
+    data class BondedDeviceCandidate(
+        val address: String,
+        val name: String?,
+        val isLeCapable: Boolean
+    )
+
+    fun selectBondedIdentityAddress(
+        scannedAddress: String,
+        scannedName: String?,
+        bonded: List<BondedDeviceCandidate>
+    ): String? {
+        if (bonded.any { it.address.equals(scannedAddress, ignoreCase = true) }) {
+            return null
+        }
+        val targetName = scannedName?.trim()
+        if (targetName.isNullOrEmpty()) return null
+        val nameMatches = bonded.filter {
+            it.name?.trim()?.equals(targetName, ignoreCase = true) == true
+        }
+        val leMatches = nameMatches.filter { it.isLeCapable }
+        val candidates = if (leMatches.isNotEmpty()) leMatches else nameMatches
+        return if (candidates.size == 1) candidates[0].address else null
+    }
+
+    fun selectNewlyConnectedIdentityAddress(
+        targetAddress: String,
+        preConnectAddresses: Set<String>,
+        connectedAddresses: List<String>,
+        bondedAddresses: Set<String>
+    ): String? {
+        val targetNorm = targetAddress.uppercase(Locale.US)
+        if (connectedAddresses.any { it.uppercase(Locale.US) == targetNorm }) {
+            return null
+        }
+        val preNorm = preConnectAddresses.mapTo(HashSet()) { it.uppercase(Locale.US) }
+        val bondedNorm = bondedAddresses.mapTo(HashSet()) { it.uppercase(Locale.US) }
+        val newlyConnected = connectedAddresses.filter { it.uppercase(Locale.US) !in preNorm }
+        return newlyConnected.firstOrNull { it.uppercase(Locale.US) in bondedNorm }
+            ?: newlyConnected.firstOrNull()
+            ?: connectedAddresses.firstOrNull { it.uppercase(Locale.US) in bondedNorm }
+            ?: connectedAddresses.firstOrNull()
     }
 
     fun isSupportedImageFilename(filename: String): Boolean {
@@ -606,6 +681,13 @@ enum class PeerTrustStatus {
     UNVERIFIED,
     TRUSTED,
     KEY_MISMATCH
+}
+
+enum class ScanDeviceCategory {
+    CHAT,
+    NAMED,
+    OTHER,
+    HIDDEN
 }
 
 class TrustedPeersStore(private val storageFile: File) {

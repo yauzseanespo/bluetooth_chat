@@ -66,6 +66,16 @@ pub(crate) fn format_chat_device_name(local_name: Option<&str>, address: &str) -
     }
 }
 
+/// Selects `WriteWithResponse` (`true`) whenever `Write` is supported (or neither flag is set),
+/// falling back to `WriteWithoutResponse` (`false`) only when `Write` is unsupported and
+/// `WriteWithoutResponse` is supported.
+pub(crate) fn select_write_with_response(
+    supports_write: bool,
+    supports_write_without_response: bool,
+) -> bool {
+    supports_write || !supports_write_without_response
+}
+
 /// Filters merged BLE advertisement entries to only devices advertising `CHAT_SERVICE_UUID`
 /// and formats their display names cleanly.
 pub(crate) fn filter_and_format_discovered(
@@ -103,6 +113,7 @@ pub struct WindowsBleAdapter {
     rx_buffer: RxQueue,
     connected: Arc<AtomicBool>,
     negotiated_mtu: Arc<AtomicUsize>,
+    write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl WindowsBleAdapter {
@@ -129,6 +140,7 @@ impl WindowsBleAdapter {
             rx_buffer: Arc::new(Mutex::new(VecDeque::new())),
             connected,
             negotiated_mtu,
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -237,7 +249,7 @@ impl WindowsBleAdapter {
         let _ = watcher.Stop();
         let _ = watcher.RemoveReceived(token);
 
-        let map = discovered.lock().unwrap();
+        let map = discovered.lock().unwrap_or_else(|e| e.into_inner());
         filter_and_format_discovered(&map)
     }
 
@@ -287,9 +299,15 @@ impl BluetoothAdapter for WindowsBleAdapter {
     async fn connect(&self, device: &BluetoothDevice) -> Result<(), String> {
         let addr = Self::parse_address(&device.address)?;
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "BLE state lock poisoned".to_string())?;
             Self::cleanup_state(&mut state);
-            self.rx_buffer.lock().unwrap().clear();
+            self.rx_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
         let rx_queue = Arc::clone(&self.rx_buffer);
         let connected = Arc::clone(&self.connected);
@@ -302,7 +320,10 @@ impl BluetoothAdapter for WindowsBleAdapter {
         .await
         .map_err(|e| format!("BLE connect task failed: {e}"))??;
 
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "BLE state lock poisoned".to_string())?;
         state.device = Some(handles.device);
         state.tx_characteristic = handles.tx_characteristic;
         state.rx_characteristic = handles.rx_characteristic;
@@ -314,9 +335,12 @@ impl BluetoothAdapter for WindowsBleAdapter {
     }
 
     async fn disconnect(&self) -> Result<(), String> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::cleanup_state(&mut state);
-        self.rx_buffer.lock().unwrap().clear();
+        self.rx_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         Ok(())
     }
 
@@ -329,8 +353,12 @@ impl BluetoothAdapter for WindowsBleAdapter {
     }
 
     async fn send(&self, data: &[u8]) -> Result<(), String> {
+        let _write_guard = self.write_lock.lock().await;
         let tx = {
-            let state = self.state.lock().unwrap();
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "BLE state lock poisoned".to_string())?;
             state
                 .tx_characteristic
                 .clone()
@@ -344,7 +372,7 @@ impl BluetoothAdapter for WindowsBleAdapter {
     }
 
     async fn receive(&self) -> Result<Vec<Vec<u8>>, String> {
-        let mut buf = self.rx_buffer.lock().unwrap();
+        let mut buf = self.rx_buffer.lock().unwrap_or_else(|e| e.into_inner());
         Ok(std::mem::take(&mut *buf).into_iter().collect())
     }
 }
@@ -369,27 +397,40 @@ impl WindowsBleAdapter {
             .DetachBuffer()
             .map_err(|e| format!("DataWriter::DetachBuffer failed: {e}"))?;
 
-        let write_without_response = tx.CharacteristicProperties().ok().is_some_and(|props| {
-            (props & GattCharacteristicProperties::WriteWithoutResponse)
-                == GattCharacteristicProperties::WriteWithoutResponse
-                && (props & GattCharacteristicProperties::Write)
-                    != GattCharacteristicProperties::Write
-        });
+        let (supports_write, supports_write_without_response) = tx
+            .CharacteristicProperties()
+            .ok()
+            .map(|props| {
+                (
+                    (props & GattCharacteristicProperties::Write)
+                        == GattCharacteristicProperties::Write,
+                    (props & GattCharacteristicProperties::WriteWithoutResponse)
+                        == GattCharacteristicProperties::WriteWithoutResponse,
+                )
+            })
+            .unwrap_or((false, false));
 
-        let status = if write_without_response {
-            tx.WriteValueWithOptionAsync(&buffer, GattWriteOption::WriteWithoutResponse)
-                .map_err(|e| format!("WriteValueWithOptionAsync failed: {e}"))?
-                .get()
-                .map_err(|e| format!("GATT write failed: {e}"))?
-        } else {
-            tx.WriteValueAsync(&buffer)
-                .map_err(|e| format!("WriteValueAsync failed: {e}"))?
-                .get()
-                .map_err(|e| format!("GATT write failed: {e}"))?
-        };
+        let write_option =
+            if select_write_with_response(supports_write, supports_write_without_response) {
+                GattWriteOption::WriteWithResponse
+            } else {
+                GattWriteOption::WriteWithoutResponse
+            };
 
+        let result = tx
+            .WriteValueWithResultAndOptionAsync(&buffer, write_option)
+            .map_err(|e| format!("WriteValueWithResultAndOptionAsync failed: {e}"))?
+            .get()
+            .map_err(|e| format!("GATT write failed: {e}"))?;
+
+        let status = result
+            .Status()
+            .map_err(|e| format!("Failed to read GATT write status: {e}"))?;
         if status != GattCommunicationStatus::Success {
-            return Err(format!("GATT write returned non-success status: {status:?}"));
+            let protocol_error = result.ProtocolError().ok().and_then(|r| r.Value().ok());
+            return Err(format!(
+                "GATT write returned non-success status: {status:?} (protocol_error: {protocol_error:?})"
+            ));
         }
         Ok(())
     }
@@ -425,6 +466,7 @@ impl WindowsBleAdapter {
         let mut tx_char: Option<GattCharacteristic> = None;
         let mut rx_char: Option<GattCharacteristic> = None;
         let mut fallback_tx: Option<GattCharacteristic> = None;
+        let mut fallback_tx_no_rsp: Option<GattCharacteristic> = None;
         let mut fallback_rx: Option<GattCharacteristic> = None;
 
         for service in services {
@@ -466,17 +508,19 @@ impl WindowsBleAdapter {
                     continue;
                 };
 
-                let can_write = (props & GattCharacteristicProperties::Write)
-                    == GattCharacteristicProperties::Write
-                    || (props & GattCharacteristicProperties::WriteWithoutResponse)
-                        == GattCharacteristicProperties::WriteWithoutResponse;
+                let has_write = (props & GattCharacteristicProperties::Write)
+                    == GattCharacteristicProperties::Write;
+                let has_write_no_rsp = (props & GattCharacteristicProperties::WriteWithoutResponse)
+                    == GattCharacteristicProperties::WriteWithoutResponse;
                 let can_notify = (props & GattCharacteristicProperties::Notify)
                     == GattCharacteristicProperties::Notify
                     || (props & GattCharacteristicProperties::Indicate)
                         == GattCharacteristicProperties::Indicate;
 
-                if fallback_tx.is_none() && can_write {
+                if fallback_tx.is_none() && has_write {
                     fallback_tx = Some(ch.clone());
+                } else if fallback_tx_no_rsp.is_none() && has_write_no_rsp {
+                    fallback_tx_no_rsp = Some(ch.clone());
                 }
                 if fallback_rx.is_none() && can_notify {
                     fallback_rx = Some(ch);
@@ -489,7 +533,7 @@ impl WindowsBleAdapter {
         }
 
         if tx_char.is_none() {
-            tx_char = fallback_tx;
+            tx_char = fallback_tx.or(fallback_tx_no_rsp);
         }
         if rx_char.is_none() {
             rx_char = fallback_rx;

@@ -5,9 +5,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use windows::core::{IInspectable, GUID};
-use windows::Devices::Bluetooth::Advertisement::{
-    BluetoothLEAdvertisementPublisher, BluetoothLEManufacturerData,
-};
 use windows::Devices::Bluetooth::{BluetoothAdapter as WinBluetoothAdapter, BluetoothError};
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristicProperties, GattCommunicationStatus, GattLocalCharacteristic,
@@ -23,24 +20,15 @@ pub const CHAT_RX_CHAR_UUID: GUID = GUID::from_u128(0x6E400002_B5A3_F393_E0A9_E5
 pub const CHAT_TX_CHAR_UUID: GUID = GUID::from_u128(0x6E400003_B5A3_F393_E0A9_E50E24DCCA9E);
 
 /// Manufacturer Specific Data Company ID (`0xFFFF` unassigned/testing) and 4-byte magic (`b"BCHT"`).
+/// Kept for the Windows scanner to detect Android peripherals and used as best-effort `ServiceData` payload.
 pub const CHAT_MANUFACTURER_ID: u16 = 0xFFFF;
 pub const CHAT_MANUFACTURER_MAGIC: &[u8; 4] = b"BCHT";
-
-/// Legacy BLE 4.x advertising PDU payload budget in bytes.
-pub(crate) const LEGACY_BLE_ADV_MAX_BYTES: usize = 31;
-
-/// Computes the serialized legacy BLE advertising PDU size for Manufacturer Specific Data:
-/// 3B Flags AD + 2B AD length/type + 2B Company ID + 4B magic = 11 bytes.
-pub(crate) fn manufacturer_adv_pdu_len() -> usize {
-    3 + 2 + 2 + CHAT_MANUFACTURER_MAGIC.len()
-}
 
 type WriteQueueItem = (GattWriteRequestedEventArgs, Deferral);
 
 #[derive(Default)]
 struct PeripheralState {
     provider: Option<GattServiceProvider>,
-    adv_publisher: Option<BluetoothLEAdvertisementPublisher>,
     rx_characteristic: Option<GattLocalCharacteristic>,
     tx_characteristic: Option<GattLocalCharacteristic>,
     write_token: Option<EventRegistrationToken>,
@@ -56,9 +44,29 @@ pub(crate) fn att_payload_from_max_pdu(max_pdu: usize) -> usize {
     max_pdu.saturating_sub(3).clamp(20, 244)
 }
 
+/// Evaluates GATT notification delivery results, returning `Err` if no clients are subscribed
+/// or if zero clients succeeded (preserving status/protocol-error diagnostics).
+pub(crate) fn evaluate_notify_results(
+    total: usize,
+    succeeded: usize,
+    last_error: Option<&str>,
+) -> Result<(), String> {
+    if total == 0 {
+        return Err("No subscribed BLE central clients to notify".to_string());
+    }
+    if succeeded == 0 {
+        let detail = last_error.unwrap_or("unknown status");
+        return Err(format!(
+            "GATT notify failed for all {total} subscribed client(s) ({detail})"
+        ));
+    }
+    Ok(())
+}
+
 /// Windows BLE GATT Server (Peripheral) for accepting incoming connections and writes.
 pub struct WindowsBlePeripheral {
     state: Mutex<PeripheralState>,
+    notify_lock: Mutex<()>,
     rx_buffer: Arc<Mutex<VecDeque<Vec<u8>>>>,
     subscribed_clients: Arc<AtomicUsize>,
     negotiated_mtu: Arc<AtomicUsize>,
@@ -68,9 +76,40 @@ impl WindowsBlePeripheral {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(PeripheralState::default()),
+            notify_lock: Mutex::new(()),
             rx_buffer: Arc::new(Mutex::new(VecDeque::new())),
             subscribed_clients: Arc::new(AtomicUsize::new(0)),
             negotiated_mtu: Arc::new(AtomicUsize::new(20)),
+        }
+    }
+
+    fn resync_subscribed_clients(
+        ch: &GattLocalCharacteristic,
+        clients_counter: &AtomicUsize,
+        mtu_counter: &AtomicUsize,
+    ) {
+        match ch.SubscribedClients() {
+            Ok(clients) => {
+                let size = clients.Size().unwrap_or(0) as usize;
+                clients_counter.store(size, Ordering::SeqCst);
+                let mut min_mtu: Option<usize> = None;
+                for client in clients {
+                    if let Ok(session) = client.Session() {
+                        if let Ok(pdu) = session.MaxPduSize() {
+                            let clamped = att_payload_from_max_pdu(pdu as usize);
+                            min_mtu = Some(match min_mtu {
+                                Some(cur) => cur.min(clamped),
+                                None => clamped,
+                            });
+                        }
+                    }
+                }
+                mtu_counter.store(min_mtu.unwrap_or(20), Ordering::SeqCst);
+            }
+            Err(_) => {
+                clients_counter.store(0, Ordering::SeqCst);
+                mtu_counter.store(20, Ordering::SeqCst);
+            }
         }
     }
 
@@ -250,41 +289,53 @@ impl WindowsBlePeripheral {
             .SubscribedClientsChanged(&TypedEventHandler::new(
                 move |sender: &Option<GattLocalCharacteristic>, _args: &Option<IInspectable>| {
                     if let Some(ch) = sender {
-                        if let Ok(clients) = ch.SubscribedClients() {
-                            if let Ok(size) = clients.Size() {
-                                clients_counter.store(size as usize, Ordering::SeqCst);
-                            }
-                            let mut min_mtu: Option<usize> = None;
-                            for client in clients {
-                                if let Ok(session) = client.Session() {
-                                    if let Ok(pdu) = session.MaxPduSize() {
-                                        let clamped = att_payload_from_max_pdu(pdu as usize);
-                                        min_mtu = Some(match min_mtu {
-                                            Some(cur) => cur.min(clamped),
-                                            None => clamped,
-                                        });
-                                    }
-                                }
-                            }
-                            mtu_counter.store(min_mtu.unwrap_or(20), Ordering::SeqCst);
-                        }
+                        Self::resync_subscribed_clients(ch, &clients_counter, &mtu_counter);
                     }
                     Ok(())
                 },
             ))
             .ok();
 
-        // IsConnectable(true) + IsDiscoverable(true) instructs WinRT GattServiceProvider
-        // to advertise CHAT_SERVICE_UUID (6E400001-B5A3-F393-E0A9-E50E24DCCA9E) in the BLE
-        // advertising PDU without suppressing the service UUID with custom overrides.
-        let adv_params =
-            GattServiceProviderAdvertisingParameters::new().map_err(|e| e.to_string())?;
-        adv_params.SetIsConnectable(true).map_err(|e| e.to_string())?;
-        adv_params
-            .SetIsDiscoverable(true)
-            .map_err(|e| e.to_string())?;
+        // Advertise ONLY via GattServiceProvider with IsConnectable(true) + IsDiscoverable(true)
+        // so clients see our connectable GATT address (never open a separate advertisement publisher,
+        // which Windows emits from a non-connectable NRPA). Attach ServiceData = b"BCHT" best-effort
+        // and retry once without ServiceData if the BLE driver rejects it.
+        let build_adv_params = |with_service_data: bool| -> Result<(GattServiceProviderAdvertisingParameters, bool), String> {
+            let params =
+                GattServiceProviderAdvertisingParameters::new().map_err(|e| e.to_string())?;
+            params.SetIsConnectable(true).map_err(|e| e.to_string())?;
+            params.SetIsDiscoverable(true).map_err(|e| e.to_string())?;
 
-        if let Err(e) = provider.StartAdvertisingWithParameters(&adv_params) {
+            let mut service_data_set = false;
+            if with_service_data {
+                if let Ok(writer) = DataWriter::new() {
+                    if writer.WriteBytes(CHAT_MANUFACTURER_MAGIC).is_ok() {
+                        if let Ok(buffer) = writer.DetachBuffer() {
+                            if params.SetServiceData(&buffer).is_ok() {
+                                service_data_set = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok((params, service_data_set))
+        };
+
+        let (adv_params, mut service_data_active) = build_adv_params(true)?;
+        let start_res = match provider.StartAdvertisingWithParameters(&adv_params) {
+            Ok(()) => Ok(()),
+            Err(first_err) if service_data_active => {
+                println!(
+                    "[BLE Peripheral] ServiceData=BCHT ile reklam başarısız ({first_err}); ServiceData olmadan yeniden deneniyor."
+                );
+                service_data_active = false;
+                let (fallback_params, _) = build_adv_params(false)?;
+                provider.StartAdvertisingWithParameters(&fallback_params)
+            }
+            Err(e) => Err(e),
+        };
+
+        if let Err(e) = start_res {
             let _ = rx_char.RemoveWriteRequested(write_token);
             if let Some(tok) = clients_token {
                 let _ = tx_char.RemoveSubscribedClientsChanged(tok);
@@ -296,19 +347,8 @@ impl WindowsBlePeripheral {
             return Err(format!("StartAdvertisingWithParameters failed: {e}"));
         }
 
-        let adv_publisher = match Self::start_manufacturer_publisher() {
-            Ok(pub_inst) => Some(pub_inst),
-            Err(err) => {
-                println!(
-                    "[BLE Peripheral] Manufacturer Specific Data (0xFFFF/BCHT) yayını başlatılamadı (devam ediliyor): {err}"
-                );
-                None
-            }
-        };
-
         let mut guard = self.state.lock().map_err(|_| "Peripheral lock poisoned")?;
         guard.provider = Some(provider);
-        guard.adv_publisher = adv_publisher;
         guard.rx_characteristic = Some(rx_char);
         guard.tx_characteristic = Some(tx_char);
         guard.write_token = Some(write_token);
@@ -317,56 +357,12 @@ impl WindowsBlePeripheral {
         guard.write_worker = Some(write_worker);
         guard.advertising = true;
 
+        let service_data_label = if service_data_active { "BCHT" } else { "yok" };
         println!(
-            "[BLE Peripheral] GATT Server aktif (IsConnectable=true, IsDiscoverable=true, Protection=Plain, Mfg=0xFFFF/BCHT {}/{}B)",
-            manufacturer_adv_pdu_len(),
-            LEGACY_BLE_ADV_MAX_BYTES
+            "[BLE Peripheral] GATT Server aktif (IsConnectable=true, IsDiscoverable=true, Protection=Plain, ServiceData={service_data_label}, ayrı publisher yok)"
         );
 
         Ok(())
-    }
-
-    fn start_manufacturer_publisher() -> Result<BluetoothLEAdvertisementPublisher, String> {
-        let pdu_len = manufacturer_adv_pdu_len();
-        if pdu_len > LEGACY_BLE_ADV_MAX_BYTES {
-            return Err(format!(
-                "Manufacturer advertising PDU ({pdu_len}B) exceeds legacy BLE limit ({LEGACY_BLE_ADV_MAX_BYTES}B)"
-            ));
-        }
-
-        let writer = DataWriter::new().map_err(|e| format!("DataWriter::new failed: {e}"))?;
-        writer
-            .WriteBytes(CHAT_MANUFACTURER_MAGIC)
-            .map_err(|e| format!("DataWriter::WriteBytes failed: {e}"))?;
-        let buffer = writer
-            .DetachBuffer()
-            .map_err(|e| format!("DataWriter::DetachBuffer failed: {e}"))?;
-
-        let mfg_data = BluetoothLEManufacturerData::new()
-            .map_err(|e| format!("BluetoothLEManufacturerData::new failed: {e}"))?;
-        mfg_data
-            .SetCompanyId(CHAT_MANUFACTURER_ID)
-            .map_err(|e| format!("SetCompanyId failed: {e}"))?;
-        mfg_data
-            .SetData(&buffer)
-            .map_err(|e| format!("SetData failed: {e}"))?;
-
-        let publisher = BluetoothLEAdvertisementPublisher::new()
-            .map_err(|e| format!("BluetoothLEAdvertisementPublisher::new failed: {e}"))?;
-        let _ = publisher.SetIsAnonymous(false);
-        let _ = publisher.SetUseExtendedAdvertisement(false);
-        publisher
-            .Advertisement()
-            .map_err(|e| format!("Advertisement() failed: {e}"))?
-            .ManufacturerData()
-            .map_err(|e| format!("ManufacturerData() failed: {e}"))?
-            .Append(&mfg_data)
-            .map_err(|e| format!("ManufacturerData::Append failed: {e}"))?;
-        publisher
-            .Start()
-            .map_err(|e| format!("BluetoothLEAdvertisementPublisher::Start failed: {e}"))?;
-
-        Ok(publisher)
     }
 
     /// Stops BLE peripheral advertising and clears active GATT provider handles.
@@ -380,9 +376,6 @@ impl WindowsBlePeripheral {
             let clients_token = guard.clients_token.take();
             if let (Some(ref tx_char), Some(token)) = (&guard.tx_characteristic, clients_token) {
                 let _ = tx_char.RemoveSubscribedClientsChanged(token);
-            }
-            if let Some(pub_inst) = guard.adv_publisher.take() {
-                let _ = pub_inst.Stop();
             }
             if let Some(ref provider) = guard.provider {
                 let _ = provider.StopAdvertising();
@@ -410,56 +403,89 @@ impl WindowsBlePeripheral {
     }
 
     /// Sends a notification payload to subscribed central clients via the TX characteristic.
+    /// Serialized via `notify_lock` so multi-frame transfers await each notification before the next.
     pub fn notify(&self, data: &[u8]) -> Result<(), String> {
+        let _notify_guard = self
+            .notify_lock
+            .lock()
+            .map_err(|_| "Peripheral notify lock poisoned".to_string())?;
+
         let tx = {
             let guard = self.state.lock().map_err(|_| "Peripheral lock poisoned")?;
+            if !guard.advertising {
+                return Err("Peripheral GATT server is not started".to_string());
+            }
             guard
                 .tx_characteristic
                 .clone()
                 .ok_or_else(|| "Peripheral GATT server is not started".to_string())?
         };
 
+        if self.subscribed_clients.load(Ordering::SeqCst) == 0 {
+            return Err("No subscribed BLE central clients to notify".to_string());
+        }
+
         let writer = DataWriter::new().map_err(|e| e.to_string())?;
         writer.WriteBytes(data).map_err(|e| e.to_string())?;
         let buffer = writer.DetachBuffer().map_err(|e| e.to_string())?;
 
-        let results = tx
+        let results = match tx
             .NotifyValueAsync(&buffer)
-            .map_err(|e| format!("NotifyValueAsync failed: {e}"))?
-            .get()
-            .map_err(|e| format!("GATT notify failed: {e}"))?;
+            .map_err(|e| format!("NotifyValueAsync failed: {e}"))
+            .and_then(|op| op.get().map_err(|e| format!("GATT notify failed: {e}")))
+        {
+            Ok(res) => res,
+            Err(err) => {
+                Self::resync_subscribed_clients(
+                    &tx,
+                    &self.subscribed_clients,
+                    &self.negotiated_mtu,
+                );
+                return Err(err);
+            }
+        };
 
-        let count = results
-            .Size()
-            .map_err(|e| format!("Failed to read GATT notify results: {e}"))?;
-        if count == 0 {
-            return Err("No subscribed BLE central clients to notify".to_string());
-        }
+        let count = match results.Size() {
+            Ok(c) => c as usize,
+            Err(e) => {
+                Self::resync_subscribed_clients(
+                    &tx,
+                    &self.subscribed_clients,
+                    &self.negotiated_mtu,
+                );
+                return Err(format!("Failed to read GATT notify results: {e}"));
+            }
+        };
 
-        let mut any_success = false;
-        let mut last_status = None;
+        let mut succeeded = 0usize;
+        let mut last_error: Option<String> = None;
         for res in results {
-            if let Ok(status) = res.Status() {
-                if status == GattCommunicationStatus::Success {
-                    any_success = true;
-                } else {
-                    last_status = Some(status);
+            match res.Status() {
+                Ok(GattCommunicationStatus::Success) => {
+                    succeeded += 1;
+                }
+                Ok(status) => {
+                    let protocol_error = res.ProtocolError().ok().and_then(|r| r.Value().ok());
+                    last_error = Some(format!(
+                        "status={status:?}, protocol_error={protocol_error:?}"
+                    ));
+                }
+                Err(e) => {
+                    last_error = Some(format!("status_read_error={e}"));
                 }
             }
         }
 
-        if !any_success {
-            return Err(format!(
-                "GATT notify failed for all {count} subscribed client(s) (last status: {last_status:?})"
-            ));
+        if count == 0 || succeeded == 0 {
+            Self::resync_subscribed_clients(&tx, &self.subscribed_clients, &self.negotiated_mtu);
         }
 
-        Ok(())
+        evaluate_notify_results(count, succeeded, last_error.as_deref())
     }
 
     /// Drains and returns all packets written to the RX characteristic, preserving packet boundaries.
     pub fn take_received(&self) -> Vec<Vec<u8>> {
-        let mut buf = self.rx_buffer.lock().unwrap();
+        let mut buf = self.rx_buffer.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *buf).into_iter().collect()
     }
 }

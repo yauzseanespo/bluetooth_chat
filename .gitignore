@@ -16,3 +16,5 @@ Thumbs.db
 
 android/.gradle/
 android/build/
+android/app/build/
+package-lock.json

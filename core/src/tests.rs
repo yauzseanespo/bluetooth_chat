@@ -754,14 +754,40 @@ fn windows_ble_service_uuid_filter_and_unnamed_fallback() {
 #[test]
 fn windows_ble_manufacturer_data_matching() {
     use crate::windows_ble::has_chat_manufacturer_data;
-    use crate::windows_ble_peripheral::{manufacturer_adv_pdu_len, LEGACY_BLE_ADV_MAX_BYTES};
 
     assert!(has_chat_manufacturer_data(0xFFFF, b"BCHT"));
     assert!(has_chat_manufacturer_data(0xFFFF, b"BCHT_extra"));
     assert!(!has_chat_manufacturer_data(0x004C, b"BCHT"));
     assert!(!has_chat_manufacturer_data(0xFFFF, b"NOPE"));
     assert!(!has_chat_manufacturer_data(0xFFFF, b"BCH"));
+}
 
-    assert_eq!(manufacturer_adv_pdu_len(), 11);
-    assert!(manufacturer_adv_pdu_len() <= LEGACY_BLE_ADV_MAX_BYTES);
+#[cfg(all(target_os = "windows", any(feature = "btle", feature = "classic")))]
+#[test]
+fn windows_ble_write_option_and_notify_result_evaluation() {
+    use crate::windows_ble::select_write_with_response;
+    use crate::windows_ble_peripheral::evaluate_notify_results;
+
+    // Prefer WriteWithResponse whenever Write is supported (or neither property flag is set)
+    assert!(select_write_with_response(true, true));
+    assert!(select_write_with_response(true, false));
+    assert!(select_write_with_response(false, false));
+    // Fall back to WriteWithoutResponse ONLY when Write is unsupported and WriteWithoutResponse is set
+    assert!(!select_write_with_response(false, true));
+
+    // Zero subscribed clients or zero successful deliveries must error with diagnostics
+    let no_clients = evaluate_notify_results(0, 0, None).unwrap_err();
+    assert!(no_clients.contains("No subscribed"));
+
+    let all_failed = evaluate_notify_results(2, 0, Some("status=Unreachable, protocol_error=Some(14)"))
+        .unwrap_err();
+    assert!(all_failed.contains("all 2"));
+    assert!(all_failed.contains("Unreachable"));
+
+    let fallback_detail = evaluate_notify_results(1, 0, None).unwrap_err();
+    assert!(fallback_detail.contains("all 1"));
+
+    // At least one successful delivery succeeds
+    assert!(evaluate_notify_results(1, 1, None).is_ok());
+    assert!(evaluate_notify_results(2, 1, Some("status=Unreachable")).is_ok());
 }

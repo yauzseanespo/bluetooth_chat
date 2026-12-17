@@ -332,14 +332,23 @@ class CryptoAndFramingTest {
                 "BCHT1234".toByteArray(Charsets.UTF_8)
             )
         )
+        assertTrue(
+            CryptoAndFraming.matchesChatAdvertisement(
+                emptyList(),
+                chatUuid,
+                null,
+                "BCHT".toByteArray(Charsets.UTF_8)
+            )
+        )
         assertFalse(
             CryptoAndFraming.matchesChatAdvertisement(
                 listOf(otherUuid),
                 chatUuid,
+                "NOPE".toByteArray(Charsets.UTF_8),
                 "NOPE".toByteArray(Charsets.UTF_8)
             )
         )
-        assertFalse(CryptoAndFraming.matchesChatAdvertisement(null, chatUuid, null))
+        assertFalse(CryptoAndFraming.matchesChatAdvertisement(null, chatUuid, null, null))
     }
 
     @Test
@@ -353,5 +362,215 @@ class CryptoAndFramingTest {
         assertEquals("GATT_ERROR (133)", CryptoAndFraming.describeGattStatus(133))
         assertEquals("GATT_FAILURE (257)", CryptoAndFraming.describeGattStatus(257))
         assertEquals("STATUS_42 (42)", CryptoAndFraming.describeGattStatus(42))
+    }
+
+    @Test
+    fun serviceUuidListFormatting() {
+        assertEquals("(yok)", CryptoAndFraming.formatServiceUuids(emptyList()))
+        assertEquals(
+            "6e400001-b5a3-f393-e0a9-e50e24dcca9e, 00001800-0000-1000-8000-00805f9b34fb",
+            CryptoAndFraming.formatServiceUuids(
+                listOf(
+                    "6e400001-b5a3-f393-e0a9-e50e24dcca9e",
+                    "00001800-0000-1000-8000-00805f9b34fb"
+                )
+            )
+        )
+    }
+
+    @Test
+    fun bondedIdentitySelection() {
+        val bonded = listOf(
+            CryptoAndFraming.BondedDeviceCandidate("AA:BB:CC:DD:70:AA", "PC-DESKTOP", isLeCapable = true),
+            CryptoAndFraming.BondedDeviceCandidate("11:22:33:44:55:66", "Headphones", isLeCapable = false)
+        )
+        assertEquals(
+            "AA:BB:CC:DD:70:AA",
+            CryptoAndFraming.selectBondedIdentityAddress("7E:12:34:56:C6:29", "PC-DESKTOP", bonded)
+        )
+        assertEquals(
+            null,
+            CryptoAndFraming.selectBondedIdentityAddress("aa:bb:cc:dd:70:aa", "PC-DESKTOP", bonded)
+        )
+        assertEquals(
+            null,
+            CryptoAndFraming.selectBondedIdentityAddress("7E:12:34:56:C6:29", "   ", bonded)
+        )
+        val ambiguous = bonded + CryptoAndFraming.BondedDeviceCandidate("AA:BB:CC:DD:70:BB", "PC-DESKTOP", isLeCapable = true)
+        assertEquals(
+            null,
+            CryptoAndFraming.selectBondedIdentityAddress("7E:12:34:56:C6:29", "PC-DESKTOP", ambiguous)
+        )
+    }
+
+    @Test
+    fun newlyConnectedIdentitySelection() {
+        assertEquals(
+            null,
+            CryptoAndFraming.selectNewlyConnectedIdentityAddress(
+                targetAddress = "7E:12:34:56:C6:29",
+                preConnectAddresses = emptySet(),
+                connectedAddresses = listOf("7e:12:34:56:c6:29"),
+                bondedAddresses = setOf("AA:BB:CC:DD:70:AA")
+            )
+        )
+        assertEquals(
+            "AA:BB:CC:DD:70:AA",
+            CryptoAndFraming.selectNewlyConnectedIdentityAddress(
+                targetAddress = "7E:12:34:56:C6:29",
+                preConnectAddresses = setOf("99:88:77:66:55:44"),
+                connectedAddresses = listOf("99:88:77:66:55:44", "12:34:56:78:9A:BC", "AA:BB:CC:DD:70:AA"),
+                bondedAddresses = setOf("aa:bb:cc:dd:70:aa")
+            )
+        )
+        assertEquals(
+            "12:34:56:78:9A:BC",
+            CryptoAndFraming.selectNewlyConnectedIdentityAddress(
+                targetAddress = "7E:12:34:56:C6:29",
+                preConnectAddresses = setOf("99:88:77:66:55:44"),
+                connectedAddresses = listOf("99:88:77:66:55:44", "12:34:56:78:9A:BC"),
+                bondedAddresses = emptySet()
+            )
+        )
+        // Even when 70:AA was already in preConnectAddresses (e.g. already-open BLE ACL),
+        // it must still be selected, preferring bonded over unbonded.
+        assertEquals(
+            "AA:BB:CC:DD:70:AA",
+            CryptoAndFraming.selectNewlyConnectedIdentityAddress(
+                targetAddress = "C2:20:00:00:00:01",
+                preConnectAddresses = setOf("12:34:56:78:9A:BC", "AA:BB:CC:DD:70:AA"),
+                connectedAddresses = listOf("12:34:56:78:9A:BC", "AA:BB:CC:DD:70:AA"),
+                bondedAddresses = setOf("aa:bb:cc:dd:70:aa")
+            )
+        )
+        // Fallback to any connected GATT device when all connected devices were in preConnectAddresses and unbonded.
+        assertEquals(
+            "12:34:56:78:9A:BC",
+            CryptoAndFraming.selectNewlyConnectedIdentityAddress(
+                targetAddress = "C2:20:00:00:00:01",
+                preConnectAddresses = setOf("12:34:56:78:9A:BC"),
+                connectedAddresses = listOf("12:34:56:78:9A:BC"),
+                bondedAddresses = emptySet()
+            )
+        )
+    }
+
+    @Test
+    fun scanResultClassification() {
+        // Non-connectable packets (e.g. NRPA) are ALWAYS hidden regardless of advertisement/name/toggle
+        assertEquals(
+            ScanDeviceCategory.HIDDEN,
+            CryptoAndFraming.classifyScanResult(
+                isConnectable = false,
+                isChatAdvertisement = true,
+                name = "YAVUZ",
+                showAllConnectable = true
+            )
+        )
+        assertEquals(
+            ScanDeviceCategory.HIDDEN,
+            CryptoAndFraming.classifyScanResult(
+                isConnectable = false,
+                isChatAdvertisement = false,
+                name = null,
+                showAllConnectable = true
+            )
+        )
+
+        // Connectable chat advertisements (Service UUID or 0xFFFF/BCHT) -> CHAT
+        assertEquals(
+            ScanDeviceCategory.CHAT,
+            CryptoAndFraming.classifyScanResult(
+                isConnectable = true,
+                isChatAdvertisement = true,
+                name = null,
+                showAllConnectable = false
+            )
+        )
+        assertEquals(
+            ScanDeviceCategory.CHAT,
+            CryptoAndFraming.classifyScanResult(
+                isConnectable = true,
+                isChatAdvertisement = true,
+                name = "Android-Peer",
+                showAllConnectable = false
+            )
+        )
+
+        // Connectable named device without chat advertisement -> NAMED (even with toggle OFF)
+        assertEquals(
+            ScanDeviceCategory.NAMED,
+            CryptoAndFraming.classifyScanResult(
+                isConnectable = true,
+                isChatAdvertisement = false,
+                name = "YAVUZ",
+                showAllConnectable = false
+            )
+        )
+        assertEquals(
+            ScanDeviceCategory.NAMED,
+            CryptoAndFraming.classifyScanResult(
+                isConnectable = true,
+                isChatAdvertisement = false,
+                name = "YAVUZ",
+                showAllConnectable = true
+            )
+        )
+
+        // Connectable unnamed device without chat advertisement -> HIDDEN when toggle OFF, OTHER when ON
+        assertEquals(
+            ScanDeviceCategory.HIDDEN,
+            CryptoAndFraming.classifyScanResult(
+                isConnectable = true,
+                isChatAdvertisement = false,
+                name = null,
+                showAllConnectable = false
+            )
+        )
+        assertEquals(
+            ScanDeviceCategory.HIDDEN,
+            CryptoAndFraming.classifyScanResult(
+                isConnectable = true,
+                isChatAdvertisement = false,
+                name = "   ",
+                showAllConnectable = false
+            )
+        )
+        assertEquals(
+            ScanDeviceCategory.OTHER,
+            CryptoAndFraming.classifyScanResult(
+                isConnectable = true,
+                isChatAdvertisement = false,
+                name = null,
+                showAllConnectable = true
+            )
+        )
+        assertEquals(
+            ScanDeviceCategory.OTHER,
+            CryptoAndFraming.classifyScanResult(
+                isConnectable = true,
+                isChatAdvertisement = false,
+                name = "   ",
+                showAllConnectable = true
+            )
+        )
+
+        // Verify label formatting for each category
+        assertEquals(
+            "⭐ Bluetooth Chat (EEFF)",
+            CryptoAndFraming.formatConnectableDeviceLabel(ScanDeviceCategory.CHAT, null, "AA:BB:CC:DD:EE:FF")
+        )
+        assertEquals(
+            "🖥️ YAVUZ (70AA)",
+            CryptoAndFraming.formatConnectableDeviceLabel(ScanDeviceCategory.NAMED, "YAVUZ", "AA:BB:CC:DD:70:AA")
+        )
+        assertEquals(
+            "BLE Cihazı (1234)",
+            CryptoAndFraming.formatConnectableDeviceLabel(ScanDeviceCategory.OTHER, null, "AA:BB:CC:DD:12:34")
+        )
+        assertEquals(
+            "",
+            CryptoAndFraming.formatConnectableDeviceLabel(ScanDeviceCategory.HIDDEN, "YAVUZ", "AA:BB:CC:DD:70:AA")
+        )
     }
 }
