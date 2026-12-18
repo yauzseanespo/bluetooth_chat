@@ -20,11 +20,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Linux system deps for Tauri
+      - name: Install Linux system deps for Tauri and BlueZ
         if: matrix.os == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.0-dev build-essential curl wget libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.0-dev libdbus-1-dev pkg-config build-essential curl wget libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -60,6 +60,17 @@ jobs:
           name: bluetooth-chat-windows-desktop
           path: target/release/desktop.exe
 
+      - name: Build Linux Desktop Release
+        if: matrix.os == 'ubuntu-22.04'
+        run: cargo build --release -p desktop --features custom-protocol
+
+      - name: Upload Linux Desktop artifact
+        if: matrix.os == 'ubuntu-22.04'
+        uses: actions/upload-artifact@v7
+        with:
+          name: bluetooth-chat-linux-desktop
+          path: target/release/desktop
+
   android-apk:
     name: Build Android APK
     runs-on: ubuntu-latest
@@ -74,16 +85,16 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
-        with:
-          gradle-version: '8.7'
 
       - name: Run Android Unit Tests
         working-directory: android
-        run: gradle testDebugUnitTest
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest
 
       - name: Build Debug APK
         working-directory: android
-        run: gradle assembleDebug
+        run: ./gradlew assembleDebug
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7

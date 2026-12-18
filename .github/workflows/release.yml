@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows Release (.exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-release-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build Windows Desktop Release (.exe)
+        run: cargo build --release -p desktop --features custom-protocol
+
+      - name: Stage Windows release asset
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item target/release/desktop.exe release-assets/bluetooth-chat-windows-x64.exe
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          path: release-assets/bluetooth-chat-windows-x64.exe
+
+  build-linux:
+    name: Build Linux Release (x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux system deps for Tauri and BlueZ
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.0-dev libdbus-1-dev pkg-config build-essential curl wget libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-release-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build Linux Desktop Release
+        run: cargo build --release -p desktop --features custom-protocol
+
+      - name: Stage Linux release asset
+        run: |
+          mkdir -p release-assets
+          cp target/release/desktop release-assets/bluetooth-chat-linux-x86_64
+          chmod +x release-assets/bluetooth-chat-linux-x86_64
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-linux
+          path: release-assets/bluetooth-chat-linux-x86_64
+
+  build-android:
+    name: Build Android Release (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Run Android Unit Tests & Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleDebug
+
+      - name: Stage Android APKs (signed release when secrets configured)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p release-assets
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-assets/bluetooth-chat-android-debug.apk
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            ANDROID_KEYSTORE_PATH="$KEYSTORE_FILE" \
+              ANDROID_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD" \
+              ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS" \
+              ANDROID_KEY_PASSWORD="$ANDROID_KEY_PASSWORD" \
+              bash -c 'cd android && ./gradlew assembleRelease'
+            cp android/app/build/outputs/apk/release/app-release.apk release-assets/bluetooth-chat-android-release.apk
+            rm -f "$KEYSTORE_FILE"
+          fi
+
+      - name: Upload Android release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-android
+          path: release-assets/*.apk
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-linux, build-android]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download Windows asset
+        uses: actions/download-artifact@v8
+        with:
+          name: release-windows
+          path: release-assets
+
+      - name: Download Linux asset
+        uses: actions/download-artifact@v8
+        with:
+          name: release-linux
+          path: release-assets
+
+      - name: Download Android assets
+        uses: actions/download-artifact@v8
+        with:
+          name: release-android
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          ls -la release-assets
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --title "Bluetooth Chat $RELEASE_TAG" \
+              --generate-notes
+          fi

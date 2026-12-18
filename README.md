@@ -1,6 +1,9 @@
 # Bluetooth Chat (`v0.1.0`)
 
-Rust, Tauri ve Kotlin (Android) ile geliştirilmiş; **Ed25519 kimlik doğrulamalı X25519 (`0x04`)** otomatik anahtar değişimi, kalıcı **TOFU (`TrustedPeers`)** MITM koruması, **AES-256-GCM** uçtan uca şifreleme, **6 haneli simetrik SAS** doğrulama kodu, **64 paketlik `ReplayGuard`** tekrarlama koruması, **şifreli küçük dosya/görsel aktarımı (`0x03`)** ve **yerel şifreli sohbet geçmişi** sunan çapraz platform BLE (Bluetooth Low Energy) mesajlaşma uygulaması.
+[![CI](https://github.com/yauzseanespo/bluetooth_chat/actions/workflows/ci.yml/badge.svg)](https://github.com/yauzseanespo/bluetooth_chat/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Rust, Tauri ve Kotlin (Android) ile geliştirilmiş; **Ed25519 kimlik doğrulamalı X25519 (`0x04`)** otomatik anahtar değişimi, kalıcı **TOFU (`TrustedPeers`)** MITM koruması, **AES-256-GCM** uçtan uca şifreleme, **6 haneli simetrik SAS** doğrulama kodu, **64 paketlik `ReplayGuard`** tekrarlama koruması, **şifreli küçük dosya/görsel aktarımı (`0x03`)**, **Android Dual-Role (Central + Peripheral)** telefon↔telefon desteği ve **yerel şifreli sohbet geçmişi** sunan çapraz platform BLE (Bluetooth Low Energy) mesajlaşma uygulaması.
 
 > **Sürüm Notu:** Workspace bileşenleri (`bluetooth_core`, `desktop`, `mobile_bridge` ve Android `versionName`) `v0.1.0` sürümünde hizalıdır (`minSdk 26` / `targetSdk 34`).
 
@@ -17,27 +20,30 @@ Rust, Tauri ve Kotlin (Android) ile geliştirilmiş; **Ed25519 kimlik doğrulama
 - **Şifreli Küçük Dosya ve Görsel Aktarımı (`0x03`):**
   - Tek çerçeveli BLE aktarımı için **14 KB** boyut sınırına kadar güvenli dosya/görsel gönderimi (`sanitize_filename` ile dizin geçişi koruması).
   - Masaüstü ve Android sohbet balonlarında desteklenen görsellerde (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`) satır içi önizleme; Android'de çok parçalı aktarımlar için canlı yüzde ilerleme çubuğu (`ProgressBar`).
-- **Dinamik BLE MTU & WinRT Dayanıklılığı:**
-  - Windows Central (`GattSession::MaxPduSize`), Windows Peripheral (abone istemcilerin minimum `MaxPduSize` değeri) ve Android (`requestMtu(512)`) arasında `20..244` bayt dinamik MTU müzakeresi.
-  - `FrameAssembler`: maks. `1024` parça sınırı, parça arası **`5 sn` hareketsizlik (inactivity)** zaman aşımı ve **`60 sn` toplam transfer üst sınırı**.
-  - Windows'ta aktif BLE tarama (`BluetoothLEScanningMode::Active`), `CHAT_SERVICE_UUID` öncelikli sıralama, önbelleksiz (`Uncached`) GATT servis keşfi, `ConnectionStatusChanged` kopma tespiti ve FIFO `mpsc` Peripheral GATT yazma işçisi.
+- **Windows PC / Linux PC ↔ Android ve Android ↔ Android Dual-Role BLE:**
+  - **Windows Peripheral & Central (`windows_ble_peripheral.rs`, `windows_ble.rs`):** Ayrı NRPA yayıncısı açmadan yalnızca `GattServiceProvider::StartAdvertisingWithParameters` (`IsConnectable=true`, `IsDiscoverable=true`, `Protection=Plain`, best-effort `ServiceData=BCHT`) ile yayın yapar; `notify_lock` ile sıralı bildirim akış kontrolü, `WriteValueWithResultAndOptionAsync` + `GattWriteOption::WriteWithResponse` zorunluluğu, `write_lock` serileştirmesi ve `GattSession::MaxPduSize - 3` dinamik MTU (`20..244` bayt) sunar.
+  - **Linux Peripheral & Central (`linux_ble_peripheral.rs`, `linux_ble.rs`):** BlueZ D-Bus (`bluer 0.17`) üzerinden hem BLE Central (tarama, `WriteOp::Request` ile yanıtlı yazma, `write_lock`, dinamik MTU, Notify akışı) hem BLE Peripheral (BlueZ GATT Server + LE Peripheral reklamı, `notify_lock` ve kopma temizliği) desteği sunar.
+  - **Android Dual-Role (`BleSessionManager.kt`, `MainActivity.kt`):**
+    - Hem BLE Central hem `BluetoothLeAdvertiser` + `BluetoothGattServer` (Peripheral) modunu destekler (`BLUETOOTH_ADVERTISE` izni dahil).
+    - Taramada `if (!result.isConnectable) return` ile bağlanılamaz NRPA paketlerini eler; `CHAT` (`⭐`), bağlanılabilir `NAMED` (`🖥️`) ve opsiyonel **Tüm bağlanılabilir BLE cihazları** (`OTHER`) sınıflandırması sunar.
+    - Adım adım `[BLE]` yaşam döngüsü UI logları, **8 sn bağlantı zaman aşımı (watchdog)** + otomatik Peripheral geri başlatma, **300 ms gecikmeli `discoverServices()`**, **1.5 sn RPA kimlik adresi yönlendirmesi** (`getConnectedDevices(GATT)` + `bondedDevices` tercihi) ve ekran döndürmede oturum sürekliliği sağlar.
+    - API 33+ (`TIRAMISU`) ve eski sürümler için `WRITE_TYPE_DEFAULT` zorunluluğu, iş parçacığı güvenli `ArrayDeque<ByteArray>` yazma/bildirim kuyruğu ve **3 sn callback zaman aşımı** kurtarması ile paket düşmesi/kilitlenmeyi önler.
 - **Yerel Şifreli Sohbet Geçmişi (Encrypted-at-Rest):**
   - Masaüstü: `.bluetooth_chat/history.enc` (`identity.key`'den türetilen anahtar + `btchat-history-aad-v1` AAD).
   - Android: `filesDir/chat_history.enc` + `filesDir/local_history.key` ve `AndroidManifest.xml` üzerinde `android:allowBackup="false"`.
-- **Platform Deneyimi:**
-  - **Masaüstü (`desktop`):** Gerçek BLE'de 150 ms arka plan `ble-event` push mimarisi + donanımsız testler için **Mock Modu**.
-  - **Android (`android`):** Ekran döndürmede (`isChangingConfigurations`) canlı BLE bağlantısını, oturum anahtarını ve mesajları koruyan `BleSessionManager`, yuvarlatılmış sohbet baloncukları ve görsel önizleme.
+- **Masaüstü Mock Modu:** Donanımsız geliştirme ve testler için üst çubuktan tek tıkla **Mock Modu** açılabilir.
 
 ---
 
-## Hızlı Kullanım Rehberi (Windows PC ↔ Android)
+## Hızlı Kullanım Rehberi (Windows PC ↔ Android / Android ↔ Android)
 
-1. **PC tarafında (`desktop`):** Uygulamayı açın ve sol panelden **Yayın Başlat (Peripheral)** butonuna tıklayın (veya Android cihaz taramak için **Cihazları Tara (BLE)** kullanın).
-2. **Android tarafında:** **BLE Tara (10s)** butonuna basın; `CHAT_SERVICE_UUID` yayınlayan PC listenin en üstünde vurgulanır (`⭐ Bluetooth Chat PC`).
+1. **Yayın Başlatan Cihazda (PC veya Android):** **Yayın Başlat (Peripheral)** butonuna basın.
+2. **Bağlanan Cihazda (Android veya PC):**
+   - Android'de **BLE Tara (10s)** butonuna basın; Bluetooth Chat servisini yayınlayan cihazlar en üstte (`⭐`), bağlanılabilir isimli cihazlar (ör. bilgisayar adınız) altında (`🖥️`) listelenir. Gerekirse **Tüm bağlanılabilir BLE cihazları** kutusunu işaretleyebilirsiniz.
+   - PC'de **Cihazları Tara (BLE)** butonuna basıp yayın yapan Android cihazı seçin.
 3. **Otomatik `0x04` El Sıkışma:** Bağlantı kurulduğunda iki cihaz Ed25519 imzalı X25519 anahtarlarını otomatik değişir ve ekranda aynı **6 haneli SAS kodunu** gösterir.
 4. **Cihaz Onayı:** Her iki ekrandaki 6 haneli SAS kodunun eşleştiğini doğrulayıp **Cihazı Onayla (SAS Eşleşti)** / **SAS Onayla** butonuna basın.
 5. **Mesajlaşma & Dosya Paylaşımı:** Şifreli metin mesajları gönderin veya 📎 butonuyla 14 KB'a kadar küçük dosya/görsel paylaşın.
-6. **Donanımsız Test (Mock Modu):** Masaüstünde üst çubuktaki **Mock Modu** onay kutusunu işaretleyerek gerçek BLE adaptörü olmadan tam şifreli akışı deneyebilirsiniz.
 
 ---
 
@@ -45,27 +51,33 @@ Rust, Tauri ve Kotlin (Android) ile geliştirilmiş; **Ed25519 kimlik doğrulama
 
 ```text
 bluetooth_chat/
-├── .github/workflows/ci.yml      # CI/CD: Clippy, Rust & Android testleri, Windows .exe ve Android .apk
-├── core/                         # Ortak Rust kütüphanesi (bluetooth_core, v0.1.0)
-│   ├── src/bluetooth.rs          # BluetoothAdapter trait (dinamik MTU, bağlantı durumu) + MockAdapter
-│   ├── src/windows_ble.rs        # Windows BLE Central (WinRT GATT Client, aktif tarama, GattSession MTU)
-│   ├── src/windows_ble_peripheral.rs # Windows BLE Peripheral (FIFO mpsc write worker, MaxPduSize, notify kontrolü)
-│   ├── src/encryption.rs         # X25519, Ed25519, TrustedPeers (TOFU), 6 haneli SAS, AES-256-GCM (AAD), ReplayGuard
-│   ├── src/framing.rs            # 5-byte MTU çerçeveleme (5sn/60sn timeout) + 0x01 / 0x02 / 0x03 / 0x04 protokolü
-│   ├── src/history.rs            # AES-256-GCM korumalı yerel sohbet geçmişi (EncryptedHistoryStore)
-│   └── src/tests.rs              # 13 çekirdek birim testi (çapraz-dil SAS & 0x04 vektörleri dahil)
-├── desktop/                      # Tauri v1.5 masaüstü uygulaması (Windows gerçek BLE + Mock Modu + TOFU, v0.1.0)
-├── dist/index.html               # Masaüstü arayüzü (tek dosyalı HTML/CSS/JS, SAS/MITM onay kartı, görsel önizleme)
-├── mobile_bridge/                # Flutter FFI köprüsü (flutter_rust_bridge uyumlu API, 0x04/0x03/0x01, v0.1.0)
-└── android/                      # Yerel Android BLE istemci uygulaması (minSdk 26, targetSdk 34, v0.1.0)
+├── .github/workflows/
+│   ├── ci.yml                      # CI: Clippy, Rust & Android testleri, Windows .exe ve Android .apk artefaktları
+│   └── release.yml                 # Tag (`v*`) ile otomatik GitHub Release yayını (.exe + .apk)
+├── LICENSE                         # MIT Lisansı
+├── core/                           # Ortak Rust kütüphanesi (bluetooth_core, v0.1.0)
+│   ├── src/bluetooth.rs            # BluetoothAdapter trait (dinamik MTU, bağlantı durumu) + MockAdapter
+│   ├── src/windows_ble.rs          # Windows BLE Central (WriteWithResponse, write_lock, Uncached GATT, MaxPduSize)
+│   ├── src/windows_ble_peripheral.rs # Windows BLE Peripheral (GattServiceProvider, notify_lock, FIFO mpsc worker)
+│   ├── src/linux_ble.rs            # Linux BLE Central (BlueZ/bluer, WriteOp::Request, write_lock, Notify, MTU)
+│   ├── src/linux_ble_peripheral.rs # Linux BLE Peripheral (BlueZ GATT Server + LE Advertisement, notify_lock)
+│   ├── src/encryption.rs           # X25519, Ed25519, TrustedPeers (TOFU), 6 haneli SAS, AES-256-GCM (AAD), ReplayGuard
+│   ├── src/framing.rs              # 5-byte MTU çerçeveleme (5sn/60sn timeout) + 0x01 / 0x02 / 0x03 / 0x04 protokolü
+│   ├── src/history.rs              # AES-256-GCM korumalı yerel sohbet geçmişi (EncryptedHistoryStore)
+│   └── src/tests.rs                # Çekirdek birim testleri (çapraz-dil vektörler, MTU, WriteOption, Notify, Linux/Windows)
+├── desktop/                        # Tauri v1.5 masaüstü uygulaması (Windows & Linux gerçek BLE + Mock Modu + TOFU, v0.1.0)
+├── dist/index.html                 # Masaüstü arayüzü (tek dosyalı HTML/CSS/JS, SAS/MITM onay kartı, görsel önizleme)
+├── mobile_bridge/                  # Flutter FFI köprüsü (flutter_rust_bridge uyumlu API, 0x04/0x03/0x01, v0.1.0)
+└── android/                        # Yerel Android Dual-Role BLE uygulaması (minSdk 26, targetSdk 34, v0.1.0)
+    ├── gradlew / gradlew.bat       # Gradle Wrapper (8.7)
     └── app/src/
         ├── main/AndroidManifest.xml
         ├── main/java/com/bluetooth/chat/
-        │   ├── BleSessionManager.kt # Yaşam döngüsünden bağımsız BLE/kripto/sohbet oturumu
-        │   ├── CryptoAndFraming.kt  # X25519, Ed25519 (0x04), TOFU TrustedPeersStore, 0x02/0x03, FrameAssembler
-        │   └── MainActivity.kt      # Sohbet baloncukları, satır içi görsel önizleme, ilerleme çubuğu, TOFU UI
+        │   ├── BleSessionManager.kt # Dual-Role BLE oturumu, RPA fallback, 8sn watchdog, WRITE_TYPE_DEFAULT kuyruğu
+        │   ├── CryptoAndFraming.kt  # X25519, Ed25519 (0x04), TOFU, 0x02/0x03, tarama/RPA sınıflandırma yardımcıları
+        │   └── MainActivity.kt      # isConnectable tarama UI, sohbet baloncukları, görsel önizleme, ilerleme çubuğu
         └── test/java/com/bluetooth/chat/
-            └── CryptoAndFramingTest.kt # Rust ile eşleşen çapraz-dil kripto/vektör JUnit4 testleri
+            └── CryptoAndFramingTest.kt # 16 JUnit4 testi (çapraz-dil vektörler, RPA, tarama sınıflandırma dahil)
 ```
 
 ---
@@ -74,7 +86,7 @@ bluetooth_chat/
 
 ### GATT UUID'leri (Nordic UART Uyumlu)
 - **Service UUID:** `6E400001-B5A3-F393-E0A9-E50E24DCCA9E`
-- **RX Characteristic (Write / Write Without Response):** `6E400002-B5A3-F393-E0A9-E50E24DCCA9E`
+- **RX Characteristic (Write):** `6E400002-B5A3-F393-E0A9-E50E24DCCA9E`
 - **TX Characteristic (Notify):** `6E400003-B5A3-F393-E0A9-E50E24DCCA9E`
 
 ### Katman 1: 5-Byte MTU Çerçeveleme (Framing)
@@ -101,35 +113,47 @@ Birleştirilen paketin ilk baytı protokol tipini belirler:
 # Tüm lint kontrolleri (sıfır uyarı politikası)
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Tüm birim testleri (25 test: bluetooth_core 13, desktop 7, mobile_bridge 5)
+# Tüm birim testleri (Windows: 32 test, Linux: 27 test)
 cargo test --workspace
 
-# Masaüstü uygulamasını geliştirme modunda başlat
+# Masaüstü uygulamasını geliştirme modunda başlat (Windows / Linux)
 cargo run -p desktop
 
-# Taşınabilir (portable) tek dosya Windows .exe üret
+# Taşınabilir release ikilisi üret (Windows .exe / Linux x86_64)
 cargo build -p desktop --release --features custom-protocol
 ```
+- **Linux sistem gereksinimleri (Ubuntu/Debian):** `sudo apt-get install -y bluez libdbus-1-dev pkg-config libwebkit2gtk-4.0-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev` (çalışma zamanında `bluetoothd` servisinin aktif olması gerekir).
 
 ### Android Uygulaması (`android/`)
 ```bash
 cd android
-gradle testDebugUnitTest
-gradle assembleDebug
+# Linux / macOS
+./gradlew testDebugUnitTest assembleDebug
+
+# Windows PowerShell
+.\gradlew.bat testDebugUnitTest assembleDebug
 ```
-- `CryptoAndFramingTest.kt` içinde 5 JUnit4 testi (Rust `bluetooth_core` ile birebir aynı sabit X25519/SAS `756807` ve Ed25519 `0x04` vektörleri dahil) yer alır.
+- `CryptoAndFramingTest.kt` içinde **16 JUnit4 testi** (Rust `bluetooth_core` ile birebir aynı sabit X25519/SAS `756807` ve Ed25519 `0x04` vektörleri, RPA kimlik seçimi ve tarama sınıflandırması dahil) yer alır.
+
+### İmzalı Android Release APK Derleme (Opsiyonel)
+Anahtar dosyası repoya eklenmez (`*.jks` / `*.keystore` `.gitignore` kapsamındadır). İmzalı `app-release.apk` üretmek için şu ortam değişkenlerini tanımlayın:
+```bash
+ANDROID_KEYSTORE_PATH=/path/to/release.keystore
+ANDROID_KEYSTORE_PASSWORD=...
+ANDROID_KEY_ALIAS=...
+ANDROID_KEY_PASSWORD=...
+./gradlew assembleRelease
+```
 
 ---
 
-## GitHub Actions Çıktıları (Artifacts)
+## GitHub Actions CI & Releases
 
-Her `push` ve `pull_request` çalışmasında [ci.yml](.github/workflows/ci.yml) otomatik olarak:
-1. Linux (`ubuntu-22.04`) ve Windows (`windows-latest`) üzerinde `cargo check --workspace`, **`cargo clippy --workspace --all-targets -- -D warnings`** ve **`cargo test --workspace`** adımlarını çalıştırır,
-2. Windows üzerinde `cargo build --release -p desktop --features custom-protocol` çıktısını **`bluetooth-chat-windows-desktop`** (`target/release/desktop.exe`) artifact'ı olarak yükler,
-3. Android JUnit4 birim testlerini (`gradle testDebugUnitTest`) geçirip debug APK'yı (`gradle assembleDebug`) **`bluetooth-chat-android-apk`** (`app-debug.apk`) artifact'ı olarak yükler.
+- **Sürekli Entegrasyon ([ci.yml](.github/workflows/ci.yml)):** Her `push` ve `pull_request` çalışmasında Linux (`ubuntu-22.04`) ve Windows (`windows-latest`) üzerinde `cargo check`, `cargo clippy -- -D warnings`, `cargo test --workspace`, Windows release `.exe`, Linux release ikilisi ve Android `./gradlew testDebugUnitTest assembleDebug` adımlarını çalıştırıp artefaktları yükler.
+- **Otomatik Sürüm Yayını ([release.yml](.github/workflows/release.yml)):** `v*` biçiminde bir Git etiketi (ör. `git tag v0.1.0 && git push origin v0.1.0`) gönderildiğinde Windows taşınabilir `.exe`, Linux `x86_64` ikilisi ve Android `.apk` dosyalarını (GitHub Secrets içinde `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` tanımlıysa imzalı `app-release.apk`, aksi halde `app-debug.apk`) otomatik olarak **GitHub Releases** sayfasında yayınlar.
 
 ---
 
 ## Lisans
 
-MIT
+Bu proje [MIT Lisansı](LICENSE) altında sunulmaktadır.

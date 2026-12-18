@@ -22,9 +22,13 @@ use bluetooth_core::history::{
     EncryptedHistoryStore,
 };
 #[cfg(target_os = "windows")]
-use bluetooth_core::windows_ble::WindowsBleAdapter;
+use bluetooth_core::windows_ble::WindowsBleAdapter as PlatformBleAdapter;
 #[cfg(target_os = "windows")]
-use bluetooth_core::windows_ble_peripheral::WindowsBlePeripheral;
+use bluetooth_core::windows_ble_peripheral::WindowsBlePeripheral as PlatformBlePeripheral;
+#[cfg(target_os = "linux")]
+use bluetooth_core::linux_ble::LinuxBleAdapter as PlatformBleAdapter;
+#[cfg(target_os = "linux")]
+use bluetooth_core::linux_ble_peripheral::LinuxBlePeripheral as PlatformBlePeripheral;
 use serde::Serialize;
 use tauri::Manager;
 
@@ -87,9 +91,9 @@ struct BlePushEvent {
 struct AppState {
     real_adapter: Arc<dyn BluetoothAdapter + Send + Sync>,
     mock_adapter: Arc<MockAdapter>,
-    #[cfg(target_os = "windows")]
-    peripheral: Arc<WindowsBlePeripheral>,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    peripheral: Arc<PlatformBlePeripheral>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     had_peripheral_client: Mutex<bool>,
     central_connected: AtomicBool,
     encrypt_enabled: AtomicBool,
@@ -124,11 +128,11 @@ impl AppState {
 
     /// True when the real (non-mock) path should go through the local GATT server.
     fn peripheral_active(&self, use_mock: bool) -> bool {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             !use_mock && self.peripheral.is_advertising()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = use_mock;
             false
@@ -136,13 +140,13 @@ impl AppState {
     }
 
     fn active_mtu(&self, use_mock: bool) -> usize {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         let mtu = if self.peripheral_active(use_mock) {
             self.peripheral.negotiated_mtu()
         } else {
             self.adapter(use_mock).negotiated_mtu()
         };
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let mtu = self.adapter(use_mock).negotiated_mtu();
         mtu.clamp(20, 244)
     }
@@ -337,7 +341,7 @@ async fn send_framed_payload(
 ) -> Result<(), String> {
     let frames = chunk_message(payload, state.active_mtu(use_mock))?;
     if state.peripheral_active(use_mock) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             let peripheral = Arc::clone(&state.peripheral);
             tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
@@ -646,7 +650,7 @@ fn app_data_dir() -> PathBuf {
 }
 
 fn compute_encryption_status(state: &AppState) -> EncryptionStatus {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     let peripheral_clients = {
         let count = state.peripheral.subscribed_client_count();
         if let Ok(mut had_client) = state.had_peripheral_client.lock() {
@@ -660,7 +664,7 @@ fn compute_encryption_status(state: &AppState) -> EncryptionStatus {
         }
         count
     };
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let peripheral_clients = 0usize;
 
     let ready = state.handshake_ready.lock().map(|g| *g).unwrap_or(false);
@@ -983,11 +987,11 @@ async fn drain_incoming_ble(
     use_mock: bool,
 ) -> Result<DrainOutcome, String> {
     let packets: Vec<Vec<u8>> = if state.peripheral_active(use_mock) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             state.peripheral.take_received()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             Vec::new()
         }
@@ -1196,7 +1200,7 @@ async fn receive_messages(
 
 #[tauri::command]
 async fn start_peripheral(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         state.reset_handshake_session();
         if let Ok(mut had) = state.had_peripheral_client.lock() {
@@ -1207,16 +1211,16 @@ async fn start_peripheral(state: tauri::State<'_, AppState>) -> Result<(), Strin
             .await
             .map_err(|e| format!("Peripheral start task failed: {e}"))?
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = state;
-        Err("BLE Peripheral mode is only supported on Windows".to_string())
+        Err("BLE Peripheral mode is only supported on Windows and Linux".to_string())
     }
 }
 
 #[tauri::command]
 fn stop_peripheral(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         state.reset_handshake_session();
         if let Ok(mut had) = state.had_peripheral_client.lock() {
@@ -1224,7 +1228,7 @@ fn stop_peripheral(state: tauri::State<'_, AppState>) -> Result<(), String> {
         }
         state.peripheral.stop()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = state;
         Ok(())
@@ -1233,11 +1237,11 @@ fn stop_peripheral(state: tauri::State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn is_peripheral_advertising(state: tauri::State<'_, AppState>) -> bool {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         state.peripheral.is_advertising()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = state;
         false
@@ -1245,11 +1249,11 @@ fn is_peripheral_advertising(state: tauri::State<'_, AppState>) -> bool {
 }
 
 fn create_real_adapter() -> Arc<dyn BluetoothAdapter + Send + Sync> {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
-        Arc::new(WindowsBleAdapter::new())
+        Arc::new(PlatformBleAdapter::new())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         Arc::new(MockAdapter::new())
     }
@@ -1268,9 +1272,9 @@ fn main() {
     let state = AppState {
         real_adapter: create_real_adapter(),
         mock_adapter: Arc::new(MockAdapter::new()),
-        #[cfg(target_os = "windows")]
-        peripheral: Arc::new(WindowsBlePeripheral::new()),
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        peripheral: Arc::new(PlatformBlePeripheral::new()),
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         had_peripheral_client: Mutex::new(false),
         central_connected: AtomicBool::new(false),
         encrypt_enabled: AtomicBool::new(true),

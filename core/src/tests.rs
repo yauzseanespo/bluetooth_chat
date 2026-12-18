@@ -791,3 +791,60 @@ fn windows_ble_write_option_and_notify_result_evaluation() {
     assert!(evaluate_notify_results(1, 1, None).is_ok());
     assert!(evaluate_notify_results(2, 1, Some("status=Unreachable")).is_ok());
 }
+
+#[test]
+fn cross_platform_ble_helpers_work_on_all_targets() {
+    use crate::bluetooth::{
+        att_payload_from_max_pdu, evaluate_notify_results, format_chat_device_label,
+        has_chat_manufacturer_data, has_chat_service_data, select_write_with_response,
+    };
+
+    assert_eq!(att_payload_from_max_pdu(0), 20);
+    assert_eq!(att_payload_from_max_pdu(23), 20);
+    assert_eq!(att_payload_from_max_pdu(185), 182);
+    assert_eq!(att_payload_from_max_pdu(517), 244);
+
+    assert!(has_chat_manufacturer_data(0xFFFF, b"BCHT"));
+    assert!(!has_chat_manufacturer_data(0x004C, b"BCHT"));
+    assert!(has_chat_service_data(b"BCHT"));
+    assert!(!has_chat_service_data(b"NOPE"));
+
+    assert_eq!(
+        format_chat_device_label(None, "aa:bb:cc:dd:ee:ff"),
+        "Bluetooth Chat (EEFF)"
+    );
+    assert_eq!(
+        format_chat_device_label(Some("Linux-PC"), "11:22:33:44:ab:cd"),
+        "Linux-PC (ABCD)"
+    );
+
+    assert!(select_write_with_response(true, true));
+    assert!(select_write_with_response(true, false));
+    assert!(!select_write_with_response(false, true));
+
+    assert!(evaluate_notify_results(0, 0, None).is_err());
+    assert!(evaluate_notify_results(1, 0, Some("disconnected")).is_err());
+    assert!(evaluate_notify_results(1, 1, None).is_ok());
+}
+
+#[cfg(all(target_os = "linux", any(feature = "btle", feature = "classic")))]
+#[tokio::test]
+async fn linux_ble_adapter_and_peripheral_basics() {
+    use crate::bluetooth::BluetoothAdapter;
+    use crate::linux_ble::LinuxBleAdapter;
+    use crate::linux_ble_peripheral::LinuxBlePeripheral;
+
+    let adapter = LinuxBleAdapter::new();
+    assert!(!adapter.is_connected());
+    assert_eq!(adapter.negotiated_mtu(), 20);
+    assert!(adapter.send(b"hello").await.is_err());
+    assert!(adapter.receive().await.unwrap().is_empty());
+
+    let peripheral = LinuxBlePeripheral::new();
+    assert!(!peripheral.is_advertising());
+    assert_eq!(peripheral.subscribed_client_count(), 0);
+    assert_eq!(peripheral.negotiated_mtu(), 20);
+    assert!(peripheral.notify(b"hello").is_err());
+    assert!(peripheral.take_received().is_empty());
+    assert!(peripheral.stop().is_ok());
+}
