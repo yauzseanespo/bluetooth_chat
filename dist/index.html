@@ -223,12 +223,85 @@
       outline: none;
     }
     input[type="text"]:focus { border-color: var(--accent); }
+    .sos-header-btn {
+      background: #991b1b;
+      color: #fff;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 700;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .sos-header-btn:hover:not(:disabled) { background: #dc2626; }
+    .sos-header-btn.listening {
+      background: #dc2626;
+      box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.45);
+    }
+    .sos-panel {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 16px;
+      background: #1a1016;
+      border-bottom: 1px solid #7f1d1d;
+      max-height: 240px;
+    }
+    .sos-panel.open { display: flex; }
+    .sos-panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #fecaca;
+    }
+    .sos-table-wrap {
+      overflow-y: auto;
+      border: 1px solid #451a1a;
+      border-radius: 6px;
+      background: #0f172a;
+    }
+    .sos-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    .sos-table th, .sos-table td {
+      padding: 6px 8px;
+      text-align: left;
+      border-bottom: 1px solid #1e293b;
+      white-space: nowrap;
+    }
+    .sos-table th {
+      background: #1e293b;
+      color: var(--muted);
+      font-weight: 600;
+      position: sticky;
+      top: 0;
+    }
+    .sos-badge {
+      display: inline-block;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      background: #7f1d1d;
+      color: #fee2e2;
+    }
+    .sos-badge.safe {
+      background: #14532d;
+      color: #dcfce7;
+    }
   </style>
 </head>
 <body>
   <header>
     <h1>Bluetooth Chat</h1>
     <div class="header-controls">
+      <button type="button" id="sosToggleBtn" class="sos-header-btn">🆘 SOS Radarı (<span id="sosCountBadge">0</span>)</button>
       <label class="mode-toggle">
         <input type="checkbox" id="encryptMode" checked />
         AES-256-GCM Şifreli
@@ -267,6 +340,32 @@
           <button id="pollBtn" style="padding: 3px 10px; font-size: 11px;">Mesajları Al</button>
         </div>
       </div>
+      <section class="sos-panel" id="sosPanel">
+        <div class="sos-panel-head">
+          <span id="sosStatusTitle">🆘 Acil Durum (SOS) Pasif BLE Radarı — Kapalı</span>
+          <div style="display: flex; gap: 6px;">
+            <button type="button" id="sosListenBtn" style="padding: 4px 10px; font-size: 11px; background: #dc2626;">Pasif Dinlemeyi Başlat</button>
+            <button type="button" id="sosClearBtn" style="padding: 4px 10px; font-size: 11px; background: #334155;">Temizle</button>
+          </div>
+        </div>
+        <div class="sos-table-wrap">
+          <table class="sos-table">
+            <thead>
+              <tr>
+                <th>Durum</th>
+                <th>Not</th>
+                <th>Pil %</th>
+                <th>RSSI</th>
+                <th>TTL (Hop)</th>
+                <th>Zaman</th>
+              </tr>
+            </thead>
+            <tbody id="sosTableBody">
+              <tr><td colspan="6" style="text-align: center; color: #94a3b8;">Henüz SOS sinyali yakalanmadı (0xFFFF / SOS1).</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
       <div class="messages" id="messages"></div>
       <form class="composer" id="chatForm">
         <input type="file" id="fileInput" style="display: none;" />
@@ -770,6 +869,110 @@
         pollIncomingMessages(false);
       }
     }, 500);
+
+    // --- SOS Passive Beacon Radar ---
+    const sosToggleBtn = document.getElementById("sosToggleBtn");
+    const sosCountBadge = document.getElementById("sosCountBadge");
+    const sosPanel = document.getElementById("sosPanel");
+    const sosStatusTitle = document.getElementById("sosStatusTitle");
+    const sosListenBtn = document.getElementById("sosListenBtn");
+    const sosClearBtn = document.getElementById("sosClearBtn");
+    const sosTableBody = document.getElementById("sosTableBody");
+    let isSosListening = false;
+
+    function rssiProximity(rssi) {
+      if (rssi >= -60) return "Çok Yakın";
+      if (rssi >= -75) return "Yakın";
+      if (rssi >= -90) return "Orta";
+      return "Uzak";
+    }
+
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderSosSignals(signals) {
+      const list = Array.isArray(signals) ? signals : [];
+      sosCountBadge.textContent = String(list.length);
+      if (list.length === 0) {
+        sosTableBody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #94a3b8;">Henüz SOS sinyali yakalanmadı (0xFFFF / SOS1).</td></tr>';
+        return;
+      }
+      const now = Date.now();
+      sosTableBody.innerHTML = list.map((s) => {
+        const ageSec = Math.max(0, Math.floor((now - (s.last_seen_ms || now)) / 1000));
+        const timeStr = new Date(s.last_seen_ms || now).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        const safeOnly = (s.status_flags & 0x08) !== 0 && (s.status_flags & 0x07) === 0;
+        const hops = Math.max(0, 3 - (s.ttl || 0));
+        const noteDisplay = s.note && s.note.trim() ? escapeHtml(s.note) : `<span style="color:#64748b;">(not yok)</span>`;
+        return `<tr>
+          <td><span class="sos-badge ${safeOnly ? "safe" : ""}">${escapeHtml(s.status_text)}</span></td>
+          <td>${noteDisplay}</td>
+          <td>🔋 ${Number(s.battery)}%</td>
+          <td>${Number(s.rssi)} dBm (${rssiProximity(Number(s.rssi))})</td>
+          <td>TTL ${Number(s.ttl)} (${hops} hop)</td>
+          <td>${timeStr} (${ageSec} sn önce)</td>
+        </tr>`;
+      }).join("");
+    }
+
+    function updateSosUiState(active) {
+      isSosListening = Boolean(active);
+      sosToggleBtn.classList.toggle("listening", isSosListening);
+      sosStatusTitle.textContent = isSosListening
+        ? "🆘 Acil Durum (SOS) Pasif BLE Radarı — Dinleniyor (0xFFFF / SOS1)"
+        : "🆘 Acil Durum (SOS) Pasif BLE Radarı — Kapalı";
+      sosListenBtn.textContent = isSosListening ? "Dinlemeyi Durdur" : "Pasif Dinlemeyi Başlat";
+      sosListenBtn.style.background = isSosListening ? "#475569" : "#dc2626";
+    }
+
+    async function refreshSosSignals() {
+      try {
+        const signals = await invoke("get_sos_signals");
+        renderSosSignals(signals);
+      } catch (_) {}
+    }
+
+    sosToggleBtn.addEventListener("click", async () => {
+      sosPanel.classList.toggle("open");
+      if (sosPanel.classList.contains("open")) {
+        const active = await invoke("is_sos_listening").catch(() => false);
+        updateSosUiState(active);
+        await refreshSosSignals();
+      }
+    });
+
+    sosListenBtn.addEventListener("click", async () => {
+      try {
+        if (isSosListening) {
+          await invoke("stop_sos_listener");
+          updateSosUiState(false);
+        } else {
+          await invoke("start_sos_listener");
+          updateSosUiState(true);
+          await refreshSosSignals();
+        }
+      } catch (err) {
+        addMsg(`SOS Dinleyici hatası: ${err}`, "sys");
+      }
+    });
+
+    sosClearBtn.addEventListener("click", async () => {
+      try {
+        await invoke("clear_sos_signals");
+        renderSosSignals([]);
+      } catch (_) {}
+    });
+
+    setInterval(() => {
+      if (isSosListening || sosPanel.classList.contains("open")) {
+        refreshSosSignals();
+      }
+    }, 1000);
   </script>
 </body>
 </html>

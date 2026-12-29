@@ -93,12 +93,15 @@ fn x25519_key_exchange_and_aes_gcm_roundtrip() {
     let bob = KeyExchangePair::generate();
     let eve = KeyExchangePair::generate();
 
-    let alice_shared = alice.derive_shared_key(&bob.public_bytes());
-    let bob_shared = bob.derive_shared_key(&alice.public_bytes());
-    let eve_shared = eve.derive_shared_key(&alice.public_bytes());
+    let alice_shared = alice.derive_shared_key(&bob.public_bytes()).unwrap();
+    let bob_shared = bob.derive_shared_key(&alice.public_bytes()).unwrap();
+    let eve_shared = eve.derive_shared_key(&alice.public_bytes()).unwrap();
 
     assert_eq!(alice_shared, bob_shared);
     assert_ne!(alice_shared, eve_shared);
+
+    // All-zero / low-order X25519 peer public key must be rejected
+    assert!(alice.derive_shared_key(&[0u8; 32]).is_err());
 
     let msg = b"End-to-end X25519 + AES-256-GCM message";
     let (nonce, ciphertext) = encrypt_message(&alice_shared, msg).expect("encrypt");
@@ -129,6 +132,22 @@ fn mtu_chunking_reassembly_timeout_and_limits() {
     let too_many = (MAX_FRAME_CHUNKS + 1).to_le_bytes();
     let bad_frame = vec![0u8, 0, 0, too_many[0], too_many[1], 0xAA];
     assert!(assembler.push_chunk(&bad_frame).is_err());
+
+    // Incomplete message interrupted by a new message with different total_chunks must reset
+    // and accept the new message's first chunk immediately without dropping it.
+    let mut recovery_assembler = FrameAssembler::new();
+    assert_eq!(recovery_assembler.push_chunk(&chunks[0]).unwrap(), None);
+    let next_msg = b"Yeni mesaj";
+    let next_chunks = chunk_message(next_msg, 20).unwrap();
+    assert_ne!(next_chunks.len(), chunks.len());
+    let mut next_out = None;
+    for c in &next_chunks {
+        next_out = recovery_assembler.push_chunk(c).unwrap();
+    }
+    assert_eq!(
+        next_out.expect("recovered immediately on new total_chunks"),
+        next_msg
+    );
 
     // Incomplete message older than timeout must auto-reset so next message succeeds
     let mut timed_assembler = FrameAssembler::with_timeout(Duration::from_millis(15));
@@ -181,8 +200,12 @@ fn ed25519_signed_handshake_sas_and_mitm_detection() {
     tampered.ephemeral_x25519_pub[0] ^= 0xFF;
     assert!(tampered.verify().is_err());
 
-    let alice_key = alice_kx.derive_shared_key(&bob_hello.ephemeral_x25519_pub);
-    let bob_key = bob_kx.derive_shared_key(&alice_hello.ephemeral_x25519_pub);
+    let alice_key = alice_kx
+        .derive_shared_key(&bob_hello.ephemeral_x25519_pub)
+        .unwrap();
+    let bob_key = bob_kx
+        .derive_shared_key(&alice_hello.ephemeral_x25519_pub)
+        .unwrap();
     assert_eq!(alice_key, bob_key);
 
     let sas_alice = compute_sas_code(&alice_id.public_bytes(), &bob_id.public_bytes(), &alice_key);
@@ -244,7 +267,7 @@ fn auto_x25519_0x01_handshake_and_0x02_encrypted_roundtrip() {
         DecodedPacket::Handshake(pub_key) => pub_key,
         other => panic!("Expected Handshake packet, got {other:?}"),
     };
-    let pc_session_key = pc_kx.derive_shared_key(&peer_pub);
+    let pc_session_key = pc_kx.derive_shared_key(&peer_pub).unwrap();
 
     let pc_hs = encode_handshake_packet(&pc_kx.public_bytes());
     let mut android_assembler = FrameAssembler::new();
@@ -258,7 +281,7 @@ fn auto_x25519_0x01_handshake_and_0x02_encrypted_roundtrip() {
         DecodedPacket::Handshake(pub_key) => pub_key,
         other => panic!("Expected Handshake packet, got {other:?}"),
     };
-    let android_session_key = android_kx.derive_shared_key(&pc_pub);
+    let android_session_key = android_kx.derive_shared_key(&pc_pub).unwrap();
     assert_eq!(pc_session_key, android_session_key);
 
     // Both endpoints derive the exact same 6-digit SAS verification code from X25519 keys
@@ -427,10 +450,19 @@ fn encrypted_local_history_store_roundtrip_and_tamper_detection() {
     assert_eq!(loaded[0].text, "Selam!");
     assert_eq!(loaded[1].attachment_name.as_deref(), Some("foto.png"));
 
-    // Wrong key must fail AES-GCM authentication
-    let wrong_store =
-        EncryptedHistoryStore::new(tmp_path.clone(), derive_history_storage_key(&IdentityKeyPair::generate()));
+    // Wrong key must fail AES-GCM authentication and append() must NOT silently wipe existing history
+    let wrong_store = EncryptedHistoryStore::new(
+        tmp_path.clone(),
+        derive_history_storage_key(&IdentityKeyPair::generate()),
+    );
     assert!(wrong_store.load().is_err());
+    assert!(wrong_store
+        .append(ChatHistoryEntry::text_message(
+            "sent",
+            "Should not overwrite".to_string()
+        ))
+        .is_err());
+    assert_eq!(store.load().unwrap().len(), 2);
 
     store.clear().unwrap();
     assert!(!tmp_path.exists());
@@ -616,8 +648,8 @@ fn cross_language_x25519_and_0x02_aes_gcm_wire_vector() {
 
     let alice_pub = alice.public_bytes();
     let bob_pub = bob.public_bytes();
-    let session_key = alice.derive_shared_key(&bob_pub);
-    assert_eq!(session_key, bob.derive_shared_key(&alice_pub));
+    let session_key = alice.derive_shared_key(&bob_pub).unwrap();
+    assert_eq!(session_key, bob.derive_shared_key(&alice_pub).unwrap());
 
     let nonce_bytes = [0x33u8; 12];
     let seq = 1u64;

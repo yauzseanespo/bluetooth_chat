@@ -378,10 +378,11 @@ impl FrameAssembler {
                 self.started_at = Some(Instant::now());
             }
             Some(prev_total) if prev_total != total => {
+                // Previous message likely lost a packet; reset and start assembling the new message cleanly.
                 self.reset();
-                return Err(format!(
-                    "Inconsistent total_chunks: expected {prev_total}, got {total}"
-                ));
+                self.expected_total = Some(total);
+                self.slots = vec![None; total as usize];
+                self.started_at = Some(Instant::now());
             }
             _ => {}
         }

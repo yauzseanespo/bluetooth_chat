@@ -42,13 +42,20 @@ impl KeyExchangePair {
     }
 
     /// Derive a 32-byte AES-256-GCM session key via `SHA-256("bluetooth_chat_x25519_v1" || shared_secret)`.
-    pub fn derive_shared_key(&self, peer_public_bytes: &[u8; 32]) -> [u8; 32] {
+    /// Rejects non-contributory (low-order / all-zero) X25519 shared secrets.
+    pub fn derive_shared_key(&self, peer_public_bytes: &[u8; 32]) -> Result<[u8; 32], String> {
         let peer_public = PublicKey::from(*peer_public_bytes);
         let shared = self.secret.diffie_hellman(&peer_public);
+        if !shared.was_contributory() {
+            return Err(
+                "Invalid X25519 peer public key (non-contributory / all-zero shared secret)"
+                    .to_string(),
+            );
+        }
         let mut hasher = Sha256::new();
         hasher.update(X25519_KDF_DOMAIN);
         hasher.update(shared.as_bytes());
-        hasher.finalize().into()
+        Ok(hasher.finalize().into())
     }
 }
 

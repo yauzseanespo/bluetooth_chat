@@ -210,7 +210,7 @@ pub fn connect_and_handshake(
     let local_fp = identity_fingerprint(&st.identity.public_bytes());
     let result = match received_hs {
         Some(ReceivedHandshake::Signed(peer_hello)) => {
-            let shared = kx.derive_shared_key(&peer_hello.ephemeral_x25519_pub);
+            let shared = kx.derive_shared_key(&peer_hello.ephemeral_x25519_pub)?;
             *st.session_key
                 .lock()
                 .map_err(|_| "Session key mutex poisoned".to_string())? = shared;
@@ -236,7 +236,7 @@ pub fn connect_and_handshake(
             }
         }
         Some(ReceivedHandshake::Legacy(peer_pub)) => {
-            let shared = kx.derive_shared_key(&peer_pub);
+            let shared = kx.derive_shared_key(&peer_pub)?;
             *st.session_key
                 .lock()
                 .map_err(|_| "Session key mutex poisoned".to_string())? = shared;
@@ -408,7 +408,7 @@ pub fn derive_shared_session_key(peer_public_key: Vec<u8>) -> Result<Vec<u8>, St
         .kx_pair
         .lock()
         .map_err(|_| "Key exchange mutex poisoned".to_string())?
-        .derive_shared_key(&peer_arr);
+        .derive_shared_key(&peer_arr)?;
     Ok(shared.to_vec())
 }
 
@@ -564,7 +564,7 @@ mod tests {
 
         let peer_kx = KeyExchangePair::generate();
         let bridge_pub_arr: [u8; 32] = bridge_pub.try_into().unwrap();
-        let peer_shared = peer_kx.derive_shared_key(&bridge_pub_arr);
+        let peer_shared = peer_kx.derive_shared_key(&bridge_pub_arr).unwrap();
         let bridge_shared = derive_shared_session_key(peer_kx.public_bytes().to_vec()).unwrap();
         assert_eq!(peer_shared.to_vec(), bridge_shared);
 

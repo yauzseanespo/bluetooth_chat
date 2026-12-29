@@ -45,15 +45,26 @@ data class ChatBubbleItem(
     val imagePath: String? = null
 )
 
+enum class UiConnectionState {
+    DISCONNECTED,
+    CONNECTING,
+    HANDSHAKING,
+    CONNECTED,
+    MITM_BLOCKED
+}
+
 data class UiStateSnapshot(
+    val connectionState: UiConnectionState,
+    val topBarTitle: String,
     val statusText: String,
     val localFingerprint: String,
     val peerFingerprint: String,
+    val sasCode: String?,
     val securityStatusText: String,
     val securityStatusColorHex: String,
     val approveBtnVisible: Boolean,
     val approveBtnText: String,
-    val encryptChecked: Boolean,
+    val isBusyConnecting: Boolean,
     val sendEnabled: Boolean,
     val fileEnabled: Boolean,
     val disconnectEnabled: Boolean,
@@ -67,6 +78,7 @@ object BleSessionManager {
         fun onChatItemAdded(item: ChatBubbleItem)
         fun onChatCleared()
         fun onTransferProgress(percent: Int, label: String?)
+        fun onDebugLogsChanged(logs: List<GroupedDebugLogEntry>)
     }
 
     val CHAT_SERVICE_UUID: UUID = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
@@ -131,6 +143,8 @@ object BleSessionManager {
     @Volatile
     private var connectedDeviceAddress: String? = null
     @Volatile
+    private var connectedDeviceLabel: String? = null
+    @Volatile
     private var pendingPeerIdentityPub: ByteArray? = null
     @Volatile
     private var lastSasCode: String? = null
@@ -155,8 +169,7 @@ object BleSessionManager {
     private var transferTotalFrames: Int = 0
     private var transferCompletedFrames: Int = 0
 
-    @Volatile
-    private var encryptEnabled: Boolean = true
+    private const val ENCRYPT_ENABLED: Boolean = true
     @Volatile
     private var statusText: String = "Bağlı cihaz yok"
     @Volatile
@@ -169,12 +182,13 @@ object BleSessionManager {
     private var approveBtnVisible: Boolean = false
     @Volatile
     private var approveBtnText: String = "SAS Onayla"
-    @Volatile
-    private var disconnectEnabled: Boolean = false
 
     private val historyLock = Any()
     private val historyLines = ArrayList<String>()
     private val chatItems = ArrayList<ChatBubbleItem>()
+
+    private val debugLogLock = Any()
+    private val debugLogs = ArrayList<GroupedDebugLogEntry>()
 
     @Synchronized
     fun init(context: Context) {
@@ -183,17 +197,7 @@ object BleSessionManager {
         localIdentity = loadOrCreateLocalIdentity()
         trustedPeers = TrustedPeersStore(File(appContext.filesDir, "trusted_peers.txt"))
         loadEncryptedHistory()
-        synchronized(historyLock) {
-            if (chatItems.isEmpty()) {
-                chatItems.add(
-                    ChatBubbleItem(
-                        timeStr = LocalTime.now().format(TIME_FMT),
-                        type = BubbleType.SYS,
-                        text = "Hazır. Karşı cihazda 'Yayın Başlat (Peripheral)' butonuna basın veya bu cihazda yayın başlatın."
-                    )
-                )
-            }
-        }
+        appendDebugLog("BleSessionManager başlatıldı.")
         initialized = true
     }
 
@@ -202,6 +206,9 @@ object BleSessionManager {
         val snapshot = buildUiSnapshot()
         val itemsCopy: List<ChatBubbleItem> = synchronized(historyLock) {
             ArrayList(chatItems)
+        }
+        val debugCopy: List<GroupedDebugLogEntry> = synchronized(debugLogLock) {
+            ArrayList(debugLogs)
         }
         val transferPair: Pair<Int, String?> = synchronized(writeLock) {
             val pct = CryptoAndFraming.computeTransferPercent(
@@ -216,6 +223,7 @@ object BleSessionManager {
             for (item in itemsCopy) {
                 l.onChatItemAdded(item)
             }
+            l.onDebugLogsChanged(debugCopy)
             l.onUiStateChanged(snapshot)
             l.onTransferProgress(transferPair.first, transferPair.second)
         }
@@ -227,13 +235,33 @@ object BleSessionManager {
         }
     }
 
-    fun setEncryptEnabled(checked: Boolean) {
-        encryptEnabled = checked
-        notifyUiState()
-    }
-
     fun appendSystemMessage(line: String) {
         appendBubble(BubbleType.SYS, line, persist = false)
+    }
+
+    fun appendDebugLog(msg: String) {
+        val ts = LocalTime.now().format(TIME_FMT)
+        val snapshot: List<GroupedDebugLogEntry> = synchronized(debugLogLock) {
+            CryptoAndFraming.appendGroupedDebugLog(debugLogs, ts, msg)
+            ArrayList(debugLogs)
+        }
+        mainHandler.post {
+            listener?.onDebugLogsChanged(snapshot)
+        }
+    }
+
+    fun clearDebugLogs() {
+        val snapshot: List<GroupedDebugLogEntry> = synchronized(debugLogLock) {
+            debugLogs.clear()
+            ArrayList(debugLogs)
+        }
+        mainHandler.post {
+            listener?.onDebugLogsChanged(snapshot)
+        }
+    }
+
+    fun getDebugLogsSnapshot(): List<GroupedDebugLogEntry> = synchronized(debugLogLock) {
+        ArrayList(debugLogs)
     }
 
     private fun hasActiveTransport(): Boolean {
@@ -246,33 +274,51 @@ object BleSessionManager {
     }
 
     private fun buildUiSnapshot(): UiStateSnapshot {
+        val currentPhase = phase
+        val isBusyConnecting = currentPhase == ConnectionPhase.CONNECTING ||
+            currentPhase == ConnectionPhase.DISCOVERING_SERVICES ||
+            currentPhase == ConnectionPhase.MTU_REQUESTING ||
+            currentPhase == ConnectionPhase.ENABLING_NOTIFICATIONS ||
+            currentPhase == ConnectionPhase.HANDSHAKE_SENT
         val hasTransport = hasActiveTransport()
-        val sendEnabled = when {
-            isMitmBlocked -> false
-            !hasTransport -> false
-            !encryptEnabled -> true
-            else -> sessionKey != null
+        val hasConnectedPeer = sessionKey != null && hasTransport
+        val isHandshaking = currentPhase == ConnectionPhase.HANDSHAKE_SENT ||
+            (isPeripheralAdvertising && subscribedPeripheralDevice != null && sessionKey == null)
+        val connectionState = when {
+            isMitmBlocked -> UiConnectionState.MITM_BLOCKED
+            hasConnectedPeer -> UiConnectionState.CONNECTED
+            isHandshaking -> UiConnectionState.HANDSHAKING
+            isBusyConnecting -> UiConnectionState.CONNECTING
+            else -> UiConnectionState.DISCONNECTED
         }
-        val fileEnabled = when {
-            isMitmBlocked -> false
-            !hasTransport -> false
-            !encryptEnabled -> false
-            else -> sessionKey != null
+        val topBarTitle = when (connectionState) {
+            UiConnectionState.CONNECTED, UiConnectionState.MITM_BLOCKED ->
+                connectedDeviceLabel ?: connectedDeviceAddress ?: "Bağlı cihaz"
+            UiConnectionState.HANDSHAKING -> "El sıkışıyor..."
+            UiConnectionState.CONNECTING -> "Bağlanıyor..."
+            UiConnectionState.DISCONNECTED ->
+                if (isPeripheralAdvertising) "Yayın aktif (Peripheral)" else "Bağlı değil"
         }
+        val disconnectEnabled = isBusyConnecting || gatt != null || subscribedPeripheralDevice != null
+        val sendEnabled = !isMitmBlocked && hasTransport && sessionKey != null
+        val fileEnabled = !isMitmBlocked && hasTransport && ENCRYPT_ENABLED && sessionKey != null
         val localFp = if (::localIdentity.isInitialized) {
             "🔑 Kimlik Parmak İzi: ${CryptoAndFraming.identityFingerprint(localIdentity.publicBytes)}"
         } else {
             "🔑 Kimlik Parmak İzi: -"
         }
         return UiStateSnapshot(
+            connectionState = connectionState,
+            topBarTitle = topBarTitle,
             statusText = statusText,
             localFingerprint = localFp,
             peerFingerprint = peerFingerprint,
+            sasCode = lastSasCode,
             securityStatusText = securityStatusText,
             securityStatusColorHex = securityStatusColorHex,
             approveBtnVisible = approveBtnVisible,
             approveBtnText = approveBtnText,
-            encryptChecked = encryptEnabled,
+            isBusyConnecting = isBusyConnecting,
             sendEnabled = sendEnabled,
             fileEnabled = fileEnabled,
             disconnectEnabled = disconnectEnabled,
@@ -280,8 +326,39 @@ object BleSessionManager {
         )
     }
 
+    fun foregroundServiceSummary(): String? {
+        if (!initialized) return null
+        val peerLabel = connectedDeviceLabel ?: connectedDeviceAddress ?: "Bağlı cihaz"
+        return when {
+            isPeripheralAdvertising && sessionKey != null && subscribedPeripheralDevice != null ->
+                "🔒 Şifreli oturum (Peripheral): $peerLabel"
+            isPeripheralAdvertising && subscribedPeripheralDevice != null ->
+                "🔑 El sıkışıyor (Peripheral): $peerLabel"
+            isPeripheralAdvertising ->
+                "📡 Yayın aktif (Peripheral) — bağlantı bekleniyor"
+            sessionKey != null && gatt != null ->
+                "🔒 Şifreli oturum: $peerLabel"
+            phase != ConnectionPhase.IDLE || gatt != null ->
+                "🔄 BLE bağlantısı sürdürülüyor..."
+            else -> null
+        }
+    }
+
+    fun stopAllFromService() {
+        if (!initialized) return
+        if (isPeripheralAdvertising) {
+            stopPeripheral(silent = false)
+        }
+        if (gatt != null || phase != ConnectionPhase.IDLE || subscribedPeripheralDevice != null) {
+            disconnect(silent = false)
+        }
+    }
+
     private fun notifyUiState() {
         val snapshot = buildUiSnapshot()
+        if (initialized) {
+            BleForegroundService.sync(appContext)
+        }
         mainHandler.post {
             listener?.onUiStateChanged(snapshot)
         }
@@ -323,7 +400,7 @@ object BleSessionManager {
 
     private fun logBleStep(msg: String) {
         Log.d(LOG_TAG, msg)
-        appendBubble(BubbleType.SYS, msg, persist = false)
+        appendDebugLog(msg)
     }
 
     private fun cancelMtuFallbackLocked() {
@@ -361,6 +438,7 @@ object BleSessionManager {
 
     @SuppressLint("MissingPermission")
     fun disconnect(silent: Boolean) {
+        val hadEstablishedSession = sessionKey != null
         synchronized(stateLock) {
             cancelAllCentralTimersLocked()
             restorePeripheralOnConnectFail = false
@@ -373,6 +451,7 @@ object BleSessionManager {
         sessionKey = null
         localKx = null
         connectedDeviceAddress = null
+        connectedDeviceLabel = null
         pendingPeerIdentityPub = null
         lastSasCode = null
         trustStatus = PeerTrustStatus.UNVERIFIED
@@ -386,15 +465,31 @@ object BleSessionManager {
         } catch (_: Exception) {
         }
         gatt = null
+        val subDev = subscribedPeripheralDevice
+        if (subDev != null) {
+            subscribedPeripheralDevice = null
+            try {
+                gattServer?.cancelConnection(subDev)
+            } catch (_: Exception) {
+            }
+        }
         if (!silent) {
-            statusText = "Bağlı cihaz yok"
+            statusText = if (isPeripheralAdvertising) {
+                "📡 Yayın aktif (Peripheral) — karşı cihaz bağlantısı bekleniyor..."
+            } else {
+                "Bağlı cihaz yok"
+            }
             peerFingerprint = "Karşı Parmak İzi: -"
             securityStatusText = "⏳ Otomatik X25519 el sıkışması bekleniyor"
             securityStatusColorHex = "#F59E0B"
             approveBtnVisible = false
-            disconnectEnabled = false
             notifyUiState()
-            appendBubble(BubbleType.SYS, "Sistem: Bağlantı kapatıldı.", persist = false)
+            appendDebugLog("Kullanıcı bağlantıyı kesti.")
+            if (hadEstablishedSession) {
+                appendBubble(BubbleType.SYS, "Bağlantı kesildi", persist = false)
+            }
+        } else if (initialized) {
+            BleForegroundService.sync(appContext)
         }
     }
 
@@ -545,11 +640,7 @@ object BleSessionManager {
         firstPacket?.let { pkt ->
             if (!sendOutgoingPacket(pkt)) {
                 resetWriteQueueAndProgress()
-                appendBubble(
-                    BubbleType.SYS,
-                    "Gönderme hatası: GATT yazma başlatılamadı.",
-                    persist = false
-                )
+                appendDebugLog("Gönderme hatası: GATT yazma başlatılamadı.")
             }
         }
     }
@@ -594,11 +685,7 @@ object BleSessionManager {
         nextPacket?.let { pkt ->
             if (!sendOutgoingPacket(pkt)) {
                 resetWriteQueueAndProgress()
-                appendBubble(
-                    BubbleType.SYS,
-                    "Gönderme hatası: Sıradaki GATT paketi yazılamadı.",
-                    persist = false
-                )
+                appendDebugLog("Gönderme hatası: Sıradaki GATT paketi yazılamadı.")
             }
         }
     }
@@ -631,6 +718,7 @@ object BleSessionManager {
         trustStatus = PeerTrustStatus.UNVERIFIED
         isMitmBlocked = false
         connectedDeviceAddress = null
+        connectedDeviceLabel = null
         subscribedPeripheralDevice = null
         txSeq.set(0L)
         replayGuard.reset()
@@ -642,6 +730,7 @@ object BleSessionManager {
                 if (newState == BluetoothProfile.STATE_DISCONNECTED &&
                     (subscribedPeripheralDevice == null || device.address == subscribedPeripheralDevice?.address)
                 ) {
+                    val hadSession = sessionKey != null
                     resetWriteQueueAndProgress()
                     assembler.reset()
                     txSeq.set(0L)
@@ -654,6 +743,7 @@ object BleSessionManager {
                     isMitmBlocked = false
                     subscribedPeripheralDevice = null
                     connectedDeviceAddress = null
+                    connectedDeviceLabel = null
                     negotiatedPacketSize = DEFAULT_MTU_PACKET_SIZE
                     synchronized(stateLock) {
                         phase = ConnectionPhase.IDLE
@@ -665,17 +755,17 @@ object BleSessionManager {
                         securityStatusColorHex = "#F59E0B"
                         approveBtnVisible = false
                         notifyUiState()
-                        appendBubble(
-                            BubbleType.SYS,
-                            "İstemci bağlantısı kesildi, yeni el sıkışma bekleniyor.",
-                            persist = false
-                        )
+                        appendDebugLog("İstemci bağlantısı kesildi, yeni el sıkışma bekleniyor.")
+                        if (hadSession) {
+                            appendBubble(BubbleType.SYS, "Bağlantı kesildi", persist = false)
+                        }
                     }
                 }
             }
 
             override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
                 negotiatedPacketSize = (mtu - 3).coerceIn(DEFAULT_MTU_PACKET_SIZE, 244)
+                appendDebugLog("[BLE-PERIPH] onMtuChanged: mtu=$mtu (pkt=${negotiatedPacketSize}B)")
             }
 
             override fun onDescriptorWriteRequest(
@@ -696,7 +786,10 @@ object BleSessionManager {
                     ) {
                         subscribedPeripheralDevice = device
                         connectedDeviceAddress = device.address
+                        val devName = try { device.name } catch (_: Exception) { null }
+                        connectedDeviceLabel = CryptoAndFraming.formatChatDeviceLabel(devName, device.address)
                         statusText = "Karşı cihaz bağlandı (${device.address}) — el sıkışma bekleniyor..."
+                        appendDebugLog("[BLE-PERIPH] CCCD bildirimleri etkinleştirildi (${device.address})")
                         notifyUiState()
                     } else if (value.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)) {
                         resetWriteQueueAndProgress()
@@ -711,6 +804,7 @@ object BleSessionManager {
                         isMitmBlocked = false
                         subscribedPeripheralDevice = null
                         connectedDeviceAddress = null
+                        connectedDeviceLabel = null
                         synchronized(stateLock) {
                             phase = ConnectionPhase.IDLE
                         }
@@ -719,6 +813,7 @@ object BleSessionManager {
                         securityStatusText = "⏳ Otomatik X25519 el sıkışması bekleniyor"
                         securityStatusColorHex = "#F59E0B"
                         approveBtnVisible = false
+                        appendDebugLog("[BLE-PERIPH] CCCD bildirimleri kapatıldı (${device.address})")
                         notifyUiState()
                     }
                 }
@@ -743,6 +838,10 @@ object BleSessionManager {
                     if (connectedDeviceAddress == null) {
                         connectedDeviceAddress = device.address
                     }
+                    if (connectedDeviceLabel == null) {
+                        val devName = try { device.name } catch (_: Exception) { null }
+                        connectedDeviceLabel = CryptoAndFraming.formatChatDeviceLabel(devName, device.address)
+                    }
                     handleIncomingChunk(value)
                 }
             }
@@ -751,11 +850,7 @@ object BleSessionManager {
                 if (gattServer == null) return
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     resetWriteQueueAndProgress()
-                    appendBubble(
-                        BubbleType.SYS,
-                        "GATT bildirim hatası (status=$status)",
-                        persist = false
-                    )
+                    appendDebugLog("GATT bildirim hatası (status=$status)")
                     return
                 }
                 completeCurrentTransferFrameAndDrain()
@@ -763,11 +858,7 @@ object BleSessionManager {
         })
 
         if (server == null) {
-            appendBubble(
-                BubbleType.SYS,
-                "Hata: BLE GATT Server başlatılamadı.",
-                persist = false
-            )
+            appendDebugLog("Hata: BLE GATT Server başlatılamadı.")
             return
         }
 
@@ -817,11 +908,7 @@ object BleSessionManager {
             .build()
         val advCb = object : AdvertiseCallback() {
             override fun onStartFailure(errorCode: Int) {
-                appendBubble(
-                    BubbleType.SYS,
-                    "Hata: BLE yayını başlatılamadı (kod=$errorCode).",
-                    persist = false
-                )
+                appendDebugLog("Hata: BLE yayını başlatılamadı (kod=$errorCode).")
                 stopPeripheral(silent = false)
             }
         }
@@ -834,13 +921,8 @@ object BleSessionManager {
         securityStatusText = "⏳ Otomatik X25519 el sıkışması bekleniyor"
         securityStatusColorHex = "#F59E0B"
         approveBtnVisible = false
-        disconnectEnabled = false
         notifyUiState()
-        appendBubble(
-            BubbleType.SYS,
-            "📡 BLE GATT Server yayını başlatıldı. Karşı cihazdan bağlandığınızda anahtar otomatik eşleşecek.",
-            persist = false
-        )
+        appendDebugLog("BLE GATT Server yayını başlatıldı (0xFFFF/BCHT + Service UUID).")
     }
 
     @SuppressLint("MissingPermission")
@@ -870,6 +952,7 @@ object BleSessionManager {
         sessionKey = null
         localKx = null
         connectedDeviceAddress = null
+        connectedDeviceLabel = null
         pendingPeerIdentityPub = null
         lastSasCode = null
         trustStatus = PeerTrustStatus.UNVERIFIED
@@ -887,9 +970,10 @@ object BleSessionManager {
             securityStatusText = "⏳ Otomatik X25519 el sıkışması bekleniyor"
             securityStatusColorHex = "#F59E0B"
             approveBtnVisible = false
-            disconnectEnabled = false
             notifyUiState()
-            appendBubble(BubbleType.SYS, "Sistem: BLE yayını durduruldu.", persist = false)
+            appendDebugLog("BLE yayını durduruldu.")
+        } else if (initialized) {
+            BleForegroundService.sync(appContext)
         }
     }
 
@@ -940,11 +1024,8 @@ object BleSessionManager {
         securityStatusColorHex = "#22C55E"
         approveBtnVisible = false
         notifyUiState()
-        appendBubble(
-            BubbleType.SYS,
-            "✅ Cihaz onaylandı ve güvenilir listeye eklendi ($addr | $fp).",
-            persist = false
-        )
+        appendDebugLog("Cihaz onaylandı ve güvenilir listeye eklendi ($addr | $fp).")
+        appendBubble(BubbleType.SYS, "✅ Cihaz doğrulandı", persist = false)
     }
 
     private fun handleIncomingChunk(chunk: ByteArray) {
@@ -963,11 +1044,7 @@ object BleSessionManager {
                     )
                     return
                 } catch (e: Exception) {
-                    appendBubble(
-                        BubbleType.SYS,
-                        "İmzalı el sıkışma hatası: ${e.message}",
-                        persist = false
-                    )
+                    appendDebugLog("İmzalı el sıkışma hatası: ${e.message}")
                     return
                 }
 
@@ -977,6 +1054,7 @@ object BleSessionManager {
                 if (alreadyActive) {
                     val msg = "[DBG-HS] Tekrarlanan el sıkışma paketi yoksayıldı (oturum zaten aktif)."
                     Log.d(LOG_TAG, msg)
+                    appendDebugLog(msg)
                     return
                 }
 
@@ -1013,6 +1091,7 @@ object BleSessionManager {
 
                     val dbgKey = "[DBG-KEY] AES-256 key[0..8]=${CryptoAndFraming.first8Hex(key)} (proto=0x04, mtu=${negotiatedPacketSize}B)"
                     Log.d(LOG_TAG, dbgKey)
+                    appendDebugLog(dbgKey)
 
                     if (isPeripheralAdvertising) {
                         val replyPacket = CryptoAndFraming.encodeSignedHandshakePacket(localIdentity, kx)
@@ -1026,12 +1105,8 @@ object BleSessionManager {
                             securityStatusColorHex = "#22C55E"
                             approveBtnVisible = false
                             notifyUiState()
-                            appendBubble(
-                                BubbleType.SYS,
-                                "🔒 Doğrulanmış Ed25519 el sıkışması tamamlandı ($peerFp, MTU=${negotiatedPacketSize}B).",
-                                persist = false
-                            )
-                            appendBubble(BubbleType.SYS, "🔢 Doğrulama Kodu (SAS): $sas", persist = false)
+                            appendDebugLog("Doğrulanmış Ed25519 el sıkışması tamamlandı ($peerFp, SAS=$sas, MTU=${negotiatedPacketSize}B).")
+                            appendBubble(BubbleType.SYS, "🔒 Şifreli bağlantı kuruldu", persist = false)
                         }
                         PeerTrustStatus.UNVERIFIED -> {
                             securityStatusText = "⚠️ Yeni Cihaz — SAS: $sas (Onaylayın)"
@@ -1039,14 +1114,10 @@ object BleSessionManager {
                             approveBtnText = "SAS Onayla"
                             approveBtnVisible = true
                             notifyUiState()
+                            appendDebugLog("Yeni cihaz bağlandı (Ed25519 Parmak İzi: $peerFp, SAS=$sas, MTU=${negotiatedPacketSize}B).")
                             appendBubble(
                                 BubbleType.SYS,
-                                "⚠️ Yeni cihaz bağlandı (Ed25519 Parmak İzi: $peerFp).",
-                                persist = false
-                            )
-                            appendBubble(
-                                BubbleType.SYS,
-                                "🔢 Doğrulama Kodu (SAS): $sas — Karşı cihaz ekranındaki kodla eşleşiyorsa 'SAS Onayla' butonuna basın.",
+                                "🔒 Şifreli bağlantı kuruldu — Yeni cihaz (SAS: $sas)",
                                 persist = false
                             )
                         }
@@ -1056,29 +1127,22 @@ object BleSessionManager {
                             approveBtnText = "Yine de Onayla"
                             approveBtnVisible = true
                             notifyUiState()
+                            appendDebugLog("MITM ŞÜPHESİ: $peerAddr için Ed25519 kimlik anahtarı değişti ($peerFp, SAS=$sas).")
                             appendBubble(
                                 BubbleType.SYS,
-                                "🚨 GÜVENLİK UYARISI (MITM ŞÜPHESİ): $peerAddr için Ed25519 kimlik anahtarı değişti! ($peerFp). Gönderim engellendi; SAS ($sas) kodunu doğrulamadan onaylamayın veya bağlantıyı kesin.",
+                                "🚨 GÜVENLİK UYARISI (MITM ŞÜPHESİ): Kimlik anahtarı değişti! Gönderim engellendi (SAS: $sas).",
                                 persist = false
                             )
                         }
                     }
                 } catch (e: Exception) {
-                    appendBubble(
-                        BubbleType.SYS,
-                        "Anahtar türetme hatası: ${e.message}",
-                        persist = false
-                    )
+                    appendDebugLog("Anahtar türetme hatası: ${e.message}")
                 }
             }
 
             CryptoAndFraming.PACKET_TYPE_HANDSHAKE -> {
                 if (full.size != 33) {
-                    appendBubble(
-                        BubbleType.SYS,
-                        "El sıkışma hatası: Geçersiz paket uzunluğu (${full.size})",
-                        persist = false
-                    )
+                    appendDebugLog("El sıkışma hatası: Geçersiz paket uzunluğu (${full.size})")
                     return
                 }
                 val alreadyActive = synchronized(stateLock) {
@@ -1087,6 +1151,7 @@ object BleSessionManager {
                 if (alreadyActive) {
                     val msg = "[DBG-HS] Tekrarlanan el sıkışma paketi yoksayıldı (oturum zaten aktif)."
                     Log.d(LOG_TAG, msg)
+                    appendDebugLog(msg)
                     return
                 }
                 val pcPubKey = full.copyOfRange(1, 33)
@@ -1114,6 +1179,7 @@ object BleSessionManager {
                     if (!accepted) return
                     val dbgKey = "[DBG-KEY] AES-256 key[0..8]=${CryptoAndFraming.first8Hex(key)} (proto=0x01, mtu=${negotiatedPacketSize}B)"
                     Log.d(LOG_TAG, dbgKey)
+                    appendDebugLog(dbgKey)
                     if (isPeripheralAdvertising) {
                         val replyPacket = CryptoAndFraming.encodeHandshakePacket(kx.publicBytes)
                         val replyFrames = CryptoAndFraming.chunkMessage(replyPacket, negotiatedPacketSize)
@@ -1123,22 +1189,14 @@ object BleSessionManager {
                     securityStatusColorHex = "#F59E0B"
                     approveBtnVisible = false
                     notifyUiState()
+                    appendDebugLog("İmzasız 0x01 el sıkışma tamamlandı (SAS=$sas, MTU=${negotiatedPacketSize}B).")
                     appendBubble(
                         BubbleType.SYS,
-                        "⚠️ İmzasız 0x01 el sıkışma tamamlandı (X25519 + AES-256-GCM, MTU paket=${negotiatedPacketSize}B).",
-                        persist = false
-                    )
-                    appendBubble(
-                        BubbleType.SYS,
-                        "🔢 Doğrulama Kodu (SAS): $sas — Karşı cihaz ekranındaki kodla aynı olmalı.",
+                        "⚠️ İmzasız şifreli bağlantı kuruldu (SAS: $sas)",
                         persist = false
                     )
                 } catch (e: Exception) {
-                    appendBubble(
-                        BubbleType.SYS,
-                        "Anahtar türetme hatası: ${e.message}",
-                        persist = false
-                    )
+                    appendDebugLog("Anahtar türetme hatası: ${e.message}")
                 }
             }
 
@@ -1153,15 +1211,12 @@ object BleSessionManager {
                 }
                 val key = sessionKey
                 if (key == null) {
-                    appendBubble(
-                        BubbleType.SYS,
-                        "[Şifreli mesaj alındı ama X25519 henüz tamamlanmadı]",
-                        persist = false
-                    )
+                    appendDebugLog("[Şifreli mesaj alındı ama X25519 henüz tamamlanmadı]")
                     return
                 }
                 val dbgRx = "[DBG-RX] recv_len=${full.size} first8=${CryptoAndFraming.first8Hex(full)} last8=${CryptoAndFraming.last8Hex(full)}"
                 Log.d(LOG_TAG, dbgRx)
+                appendDebugLog(dbgRx)
                 val encPayload = full.copyOfRange(1, full.size)
                 try {
                     val plain = String(
@@ -1170,9 +1225,9 @@ object BleSessionManager {
                     )
                     appendBubble(BubbleType.RECV, plain, persist = true, historyPrefix = "Karşı: ")
                 } catch (e: SecurityException) {
-                    appendBubble(BubbleType.SYS, "[Güvenlik: ${e.message}]", persist = false)
+                    appendDebugLog("[Güvenlik: ${e.message}]")
                 } catch (e: Exception) {
-                    appendBubble(BubbleType.SYS, "[Çözme hatası: ${e.message}]", persist = false)
+                    appendDebugLog("[Çözme hatası: ${e.message}]")
                 }
             }
 
@@ -1187,11 +1242,7 @@ object BleSessionManager {
                 }
                 val key = sessionKey
                 if (key == null) {
-                    appendBubble(
-                        BubbleType.SYS,
-                        "[Şifreli dosya alındı ama X25519 henüz tamamlanmadı]",
-                        persist = false
-                    )
+                    appendDebugLog("[Şifreli dosya alındı ama X25519 henüz tamamlanmadı]")
                     return
                 }
                 val encPayload = full.copyOfRange(1, full.size)
@@ -1215,23 +1266,19 @@ object BleSessionManager {
                         historyPrefix = "Karşı (Dosya): "
                     )
                 } catch (e: SecurityException) {
-                    appendBubble(BubbleType.SYS, "[Güvenlik: ${e.message}]", persist = false)
+                    appendDebugLog("[Güvenlik: ${e.message}]")
                 } catch (e: Exception) {
-                    appendBubble(BubbleType.SYS, "[Dosya çözme hatası: ${e.message}]", persist = false)
+                    appendDebugLog("[Dosya çözme hatası: ${e.message}]")
                 }
             }
 
             else -> {
-                if (encryptEnabled) {
-                    appendBubble(
-                        BubbleType.SYS,
-                        "[Güvenlik: Şifreli modda şifresiz paket reddedildi]",
-                        persist = false
-                    )
-                } else {
-                    val text = String(full, Charsets.UTF_8)
-                    appendBubble(BubbleType.RECV, text, persist = true, historyPrefix = "Karşı: ")
-                }
+                appendDebugLog("[Güvenlik: Şifreli modda şifresiz paket reddedildi (${full.size}B)]")
+                appendBubble(
+                    BubbleType.SYS,
+                    "[Güvenlik: Şifreli modda şifresiz paket reddedildi]",
+                    persist = false
+                )
             }
         }
     }
@@ -1254,6 +1301,7 @@ object BleSessionManager {
         rxChar = null
         txChar = null
         connectedDeviceAddress = null
+        connectedDeviceLabel = null
         pendingPeerIdentityPub = null
         lastSasCode = null
         trustStatus = PeerTrustStatus.UNVERIFIED
@@ -1275,7 +1323,6 @@ object BleSessionManager {
         securityStatusText = "⏳ Otomatik X25519 el sıkışması bekleniyor"
         securityStatusColorHex = "#F59E0B"
         approveBtnVisible = false
-        disconnectEnabled = false
         notifyUiState()
         logBleStep("[BLE] Bağlantı zaman aşımı / düştü ($reason)")
 
@@ -1289,7 +1336,7 @@ object BleSessionManager {
     private fun enableNotificationsAndHandshake(g: BluetoothGatt, peerAddr: String) {
         statusText = "Bağlı: $peerAddr (MTU=${negotiatedPacketSize + 3})"
         notifyUiState()
-        appendBubble(BubbleType.SYS, "Sistem: GATT servisine bağlanıldı.", persist = false)
+        appendDebugLog("GATT servisine bağlanıldı ($peerAddr, MTU=${negotiatedPacketSize + 3}).")
 
         val tx = txChar
         val cccd = tx?.getDescriptor(CCCD_UUID)
@@ -1374,7 +1421,6 @@ object BleSessionManager {
 
         connectedDeviceAddress = peerAddr
         statusText = "Bağlı ($peerAddr), servisler keşfediliyor..."
-        disconnectEnabled = true
         notifyUiState()
 
         val discoverTask = Runnable {
@@ -1589,6 +1635,8 @@ object BleSessionManager {
         rxChar = null
         txChar = null
         connectedDeviceAddress = targetDevice.address
+        val friendlyName = advertisedName ?: try { targetDevice.name } catch (_: Exception) { null }
+        connectedDeviceLabel = CryptoAndFraming.formatChatDeviceLabel(friendlyName, targetDevice.address)
         pendingPeerIdentityPub = null
         lastSasCode = null
         trustStatus = PeerTrustStatus.UNVERIFIED
@@ -1600,12 +1648,6 @@ object BleSessionManager {
         securityStatusText = "⏳ Otomatik X25519 el sıkışması bekleniyor"
         securityStatusColorHex = "#F59E0B"
         approveBtnVisible = false
-        disconnectEnabled = false
-        notifyUiState()
-
-        if (!targetDevice.address.equals(device.address, ignoreCase = true)) {
-            logBleStep("[BLE] Eşleşmiş kimlik adresi tercih edildi: ${device.address} -> ${targetDevice.address}")
-        }
 
         try {
             gatt?.disconnect()
@@ -1619,6 +1661,11 @@ object BleSessionManager {
             restorePeripheralOnConnectFail = shouldRestorePeripheral
             phase = ConnectionPhase.CONNECTING
             connectAttemptSeq
+        }
+        notifyUiState()
+
+        if (!targetDevice.address.equals(device.address, ignoreCase = true)) {
+            logBleStep("[BLE] Eşleşmiş kimlik adresi tercih edildi: ${device.address} -> ${targetDevice.address}")
         }
 
         val gattCallback = object : BluetoothGattCallback() {
@@ -1650,6 +1697,7 @@ object BleSessionManager {
                     rxChar = null
                     txChar = null
                     connectedDeviceAddress = null
+                    connectedDeviceLabel = null
                     pendingPeerIdentityPub = null
                     lastSasCode = null
                     trustStatus = PeerTrustStatus.UNVERIFIED
@@ -1669,13 +1717,9 @@ object BleSessionManager {
                     securityStatusText = "⏳ Otomatik X25519 el sıkışması bekleniyor"
                     securityStatusColorHex = "#F59E0B"
                     approveBtnVisible = false
-                    disconnectEnabled = false
                     notifyUiState()
-                    appendBubble(
-                        BubbleType.SYS,
-                        "Sistem: Bağlantı kesildi ($statusLabel).",
-                        persist = false
-                    )
+                    appendDebugLog("Bağlantı kesildi ($statusLabel).")
+                    appendBubble(BubbleType.SYS, "Bağlantı kesildi", persist = false)
                     return
                 }
 
@@ -1817,11 +1861,7 @@ object BleSessionManager {
                     }
                     if (!shouldHandshake) return
                     if (status != BluetoothGatt.GATT_SUCCESS) {
-                        appendBubble(
-                            BubbleType.SYS,
-                            "Bildirim (CCCD) hatası (status=$status), yine de el sıkışma deneniyor...",
-                            persist = false
-                        )
+                        appendDebugLog("Bildirim (CCCD) hatası (status=$status), yine de el sıkışma deneniyor...")
                     }
                     sendAutomaticHandshake()
                 }
@@ -1835,11 +1875,7 @@ object BleSessionManager {
                 if (gatt !== g) return
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     resetWriteQueueAndProgress()
-                    appendBubble(
-                        BubbleType.SYS,
-                        "GATT yazma hatası (status=$status)",
-                        persist = false
-                    )
+                    appendDebugLog("GATT yazma hatası (status=$status)")
                     return
                 }
                 completeCurrentTransferFrameAndDrain()
@@ -1903,21 +1939,18 @@ object BleSessionManager {
         if (!hasActiveTransport() || text.isEmpty()) return false
 
         return try {
-            val seq = if (encryptEnabled) txSeq.incrementAndGet() else 0L
-            val payload = if (encryptEnabled) {
-                val key = sessionKey
-                    ?: throw IllegalStateException("X25519 el sıkışması henüz tamamlanmadı.")
-                CryptoAndFraming.encodeEncryptedPacket(
-                    key,
-                    seq,
-                    text.toByteArray(Charsets.UTF_8)
-                )
-            } else {
+            val seq = txSeq.incrementAndGet()
+            val key = sessionKey
+                ?: throw IllegalStateException("X25519 el sıkışması henüz tamamlanmadı.")
+            val payload = CryptoAndFraming.encodeEncryptedPacket(
+                key,
+                seq,
                 text.toByteArray(Charsets.UTF_8)
-            }
+            )
 
             val dbgTx = "[DBG-TX] sent_len=${payload.size} first8=${CryptoAndFraming.first8Hex(payload)} last8=${CryptoAndFraming.last8Hex(payload)} seq=$seq mtu=$negotiatedPacketSize"
             Log.d(LOG_TAG, dbgTx)
+            appendDebugLog(dbgTx)
 
             val frames = CryptoAndFraming.chunkMessage(payload, negotiatedPacketSize)
             enqueueFrames(frames)
@@ -1959,14 +1992,6 @@ object BleSessionManager {
             appendBubble(
                 BubbleType.SYS,
                 "Sistem: Dosya göndermek için önce bir cihaza bağlanın veya yayın başlatın.",
-                persist = false
-            )
-            return
-        }
-        if (!encryptEnabled) {
-            appendBubble(
-                BubbleType.SYS,
-                "Sistem: Dosya aktarımı (0x03) yalnızca şifreli modda desteklenir.",
                 persist = false
             )
             return

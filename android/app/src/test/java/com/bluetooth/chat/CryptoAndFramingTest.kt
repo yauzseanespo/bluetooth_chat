@@ -20,6 +20,11 @@ class CryptoAndFramingTest {
         val bobSas = CryptoAndFraming.computeSasCode(bob.publicBytes, alice.publicBytes, bobKey)
         assertEquals(6, aliceSas.length)
         assertEquals(aliceSas, bobSas)
+
+        // All-zero / low-order X25519 peer public key must be rejected
+        assertThrows(SecurityException::class.java) {
+            alice.deriveSharedAesKey(ByteArray(32))
+        }
     }
 
     @Test
@@ -571,6 +576,102 @@ class CryptoAndFramingTest {
         assertEquals(
             "",
             CryptoAndFraming.formatConnectableDeviceLabel(ScanDeviceCategory.HIDDEN, "YAVUZ", "AA:BB:CC:DD:70:AA")
+        )
+    }
+
+    @Test
+    fun groupedDebugLogDeduplicationCapAndFormatting() {
+        val logs = ArrayList<GroupedDebugLogEntry>()
+
+        // Consecutive identical messages collapse into one entry with updated timeStr and count
+        CryptoAndFraming.appendGroupedDebugLog(logs, "12:00:00", "GATT status 133", maxSize = 3)
+        CryptoAndFraming.appendGroupedDebugLog(logs, "12:00:02", "GATT status 133", maxSize = 3)
+        CryptoAndFraming.appendGroupedDebugLog(logs, "12:00:05", "GATT status 133", maxSize = 3)
+        assertEquals(1, logs.size)
+        assertEquals(GroupedDebugLogEntry("12:00:05", "GATT status 133", 3), logs[0])
+        assertEquals("[12:00:05] [3x] GATT status 133", CryptoAndFraming.formatGroupedDebugLog(logs[0]))
+
+        // Different message creates a separate entry; returning to an earlier message does NOT merge non-consecutively
+        CryptoAndFraming.appendGroupedDebugLog(logs, "12:00:06", "MTU 512", maxSize = 3)
+        CryptoAndFraming.appendGroupedDebugLog(logs, "12:00:07", "GATT status 133", maxSize = 3)
+        assertEquals(3, logs.size)
+        assertEquals("[12:00:06] MTU 512", CryptoAndFraming.formatGroupedDebugLog(logs[1]))
+        assertEquals("[12:00:07] GATT status 133", CryptoAndFraming.formatGroupedDebugLog(logs[2]))
+
+        // Exceeding maxSize evicts the oldest entry
+        CryptoAndFraming.appendGroupedDebugLog(logs, "12:00:08", "Handshake OK", maxSize = 3)
+        assertEquals(3, logs.size)
+        assertEquals("MTU 512", logs[0].message)
+        assertEquals("GATT status 133", logs[1].message)
+        assertEquals("Handshake OK", logs[2].message)
+    }
+
+    @Test
+    fun controlAvailabilityStateMatrix() {
+        // IDLE
+        assertEquals(
+            ControlAvailability(disconnectEnabled = false, scanEnabled = true, advertiseEnabled = true),
+            CryptoAndFraming.computeControlAvailability(
+                isBusyConnecting = false,
+                isConnected = false,
+                isAdvertising = false,
+                isScanning = false
+            )
+        )
+
+        // CONNECTING / HANDSHAKING: KES must be enabled, scan & advertise locked
+        assertEquals(
+            ControlAvailability(disconnectEnabled = true, scanEnabled = false, advertiseEnabled = false),
+            CryptoAndFraming.computeControlAvailability(
+                isBusyConnecting = true,
+                isConnected = false,
+                isAdvertising = false,
+                isScanning = false
+            )
+        )
+
+        // CONNECTED (not scanning)
+        assertEquals(
+            ControlAvailability(disconnectEnabled = true, scanEnabled = true, advertiseEnabled = true),
+            CryptoAndFraming.computeControlAvailability(
+                isBusyConnecting = false,
+                isConnected = true,
+                isAdvertising = false,
+                isScanning = false
+            )
+        )
+
+        // ADVERTISING (idle peripheral waiting for central)
+        assertEquals(
+            ControlAvailability(disconnectEnabled = false, scanEnabled = true, advertiseEnabled = true),
+            CryptoAndFraming.computeControlAvailability(
+                isBusyConnecting = false,
+                isConnected = false,
+                isAdvertising = true,
+                isScanning = false
+            )
+        )
+
+        // SCANNING (while idle)
+        assertEquals(
+            ControlAvailability(disconnectEnabled = false, scanEnabled = false, advertiseEnabled = true),
+            CryptoAndFraming.computeControlAvailability(
+                isBusyConnecting = false,
+                isConnected = false,
+                isAdvertising = false,
+                isScanning = true
+            )
+        )
+
+        // CONNECTED + SCANNING
+        assertEquals(
+            ControlAvailability(disconnectEnabled = true, scanEnabled = false, advertiseEnabled = true),
+            CryptoAndFraming.computeControlAvailability(
+                isBusyConnecting = false,
+                isConnected = true,
+                isAdvertising = false,
+                isScanning = true
+            )
         )
     }
 }

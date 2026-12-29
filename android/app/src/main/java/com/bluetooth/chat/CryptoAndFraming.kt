@@ -129,6 +129,42 @@ object CryptoAndFraming {
         ScanDeviceCategory.HIDDEN -> ""
     }
 
+    fun appendGroupedDebugLog(
+        logs: MutableList<GroupedDebugLogEntry>,
+        timeStr: String,
+        message: String,
+        maxSize: Int = 250
+    ) {
+        val last = logs.lastOrNull()
+        if (last != null && last.message == message) {
+            logs[logs.lastIndex] = last.copy(timeStr = timeStr, count = last.count + 1)
+        } else {
+            logs.add(GroupedDebugLogEntry(timeStr = timeStr, message = message, count = 1))
+            val cap = maxOf(1, maxSize)
+            while (logs.size > cap) {
+                logs.removeAt(0)
+            }
+        }
+    }
+
+    fun formatGroupedDebugLog(entry: GroupedDebugLogEntry): String =
+        if (entry.count > 1) {
+            "[${entry.timeStr}] [${entry.count}x] ${entry.message}"
+        } else {
+            "[${entry.timeStr}] ${entry.message}"
+        }
+
+    fun computeControlAvailability(
+        isBusyConnecting: Boolean,
+        isConnected: Boolean,
+        @Suppress("UNUSED_PARAMETER") isAdvertising: Boolean,
+        isScanning: Boolean
+    ): ControlAvailability = ControlAvailability(
+        disconnectEnabled = isBusyConnecting || isConnected,
+        scanEnabled = !isBusyConnecting && !isScanning,
+        advertiseEnabled = !isBusyConnecting
+    )
+
     fun hasChatManufacturerMagic(payload: ByteArray?): Boolean {
         if (payload == null || payload.size < CHAT_MANUFACTURER_MAGIC.size) return false
         for (i in CHAT_MANUFACTURER_MAGIC.indices) {
@@ -296,7 +332,17 @@ object CryptoAndFraming {
             val agreement = X25519Agreement()
             agreement.init(privateKey)
             val sharedSecret = ByteArray(32)
-            agreement.calculateAgreement(peerPub, sharedSecret, 0)
+            try {
+                agreement.calculateAgreement(peerPub, sharedSecret, 0)
+            } catch (e: IllegalStateException) {
+                throw SecurityException(
+                    "Geçersiz X25519 açık anahtarı (düşük mertebeli / tümü sıfır paylaşılan sır).",
+                    e
+                )
+            }
+            if (sharedSecret.all { it == 0.toByte() }) {
+                throw SecurityException("Geçersiz X25519 açık anahtarı (düşük mertebeli / tümü sıfır paylaşılan sır).")
+            }
 
             val sha256 = MessageDigest.getInstance("SHA-256")
             sha256.update(X25519_KDF_DOMAIN)
@@ -326,7 +372,7 @@ object CryptoAndFraming {
             ((d[2].toLong() and 0xFF) shl 8) or
             (d[3].toLong() and 0xFF)
         val code = u32 % 1_000_000L
-        return String.format("%06d", code)
+        return String.format(Locale.US, "%06d", code)
     }
 
     private fun compareUnsigned(a: ByteArray, b: ByteArray): Int {
@@ -689,6 +735,18 @@ enum class ScanDeviceCategory {
     OTHER,
     HIDDEN
 }
+
+data class GroupedDebugLogEntry(
+    val timeStr: String,
+    val message: String,
+    val count: Int = 1
+)
+
+data class ControlAvailability(
+    val disconnectEnabled: Boolean,
+    val scanEnabled: Boolean,
+    val advertiseEnabled: Boolean
+)
 
 class TrustedPeersStore(private val storageFile: File) {
     private val peers = LinkedHashMap<String, ByteArray>()

@@ -21,14 +21,19 @@ use bluetooth_core::history::{
     derive_history_storage_key, detect_image_mime, encode_base64, now_unix_ms, ChatHistoryEntry,
     EncryptedHistoryStore,
 };
+use bluetooth_core::sos::SosSignalEvent;
 #[cfg(target_os = "windows")]
 use bluetooth_core::windows_ble::WindowsBleAdapter as PlatformBleAdapter;
 #[cfg(target_os = "windows")]
 use bluetooth_core::windows_ble_peripheral::WindowsBlePeripheral as PlatformBlePeripheral;
+#[cfg(target_os = "windows")]
+use bluetooth_core::windows_sos::WindowsSosListener as PlatformSosListener;
 #[cfg(target_os = "linux")]
 use bluetooth_core::linux_ble::LinuxBleAdapter as PlatformBleAdapter;
 #[cfg(target_os = "linux")]
 use bluetooth_core::linux_ble_peripheral::LinuxBlePeripheral as PlatformBlePeripheral;
+#[cfg(target_os = "linux")]
+use bluetooth_core::linux_sos::LinuxSosListener as PlatformSosListener;
 use serde::Serialize;
 use tauri::Manager;
 
@@ -95,6 +100,8 @@ struct AppState {
     peripheral: Arc<PlatformBlePeripheral>,
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     had_peripheral_client: Mutex<bool>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    sos_listener: Arc<PlatformSosListener>,
     central_connected: AtomicBool,
     encrypt_enabled: AtomicBool,
     identity: IdentityKeyPair,
@@ -417,7 +424,7 @@ fn handle_incoming_signed_handshake(
             .lock()
             .map_err(|_| "Key exchange lock poisoned".to_string())?;
         (
-            kx.derive_shared_key(&hello.ephemeral_x25519_pub),
+            kx.derive_shared_key(&hello.ephemeral_x25519_pub)?,
             HandshakeHello::create(local_identity, &kx),
         )
     };
@@ -545,7 +552,7 @@ fn handle_incoming_handshake(
         let kx = kx_pair
             .lock()
             .map_err(|_| "Key exchange lock poisoned".to_string())?;
-        (kx.derive_shared_key(&peer_pub), kx.public_bytes())
+        (kx.derive_shared_key(&peer_pub)?, kx.public_bytes())
     };
 
     let sas = compute_sas_code(&local_pub, &peer_pub, &shared);
@@ -1248,6 +1255,73 @@ fn is_peripheral_advertising(state: tauri::State<'_, AppState>) -> bool {
     }
 }
 
+#[tauri::command]
+async fn start_sos_listener(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let listener = Arc::clone(&state.sos_listener);
+        tauri::async_runtime::spawn_blocking(move || listener.start())
+            .await
+            .map_err(|e| format!("SOS listener start task failed: {e}"))?
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = state;
+        Err("SOS BLE pasif dinleme yalnızca Windows ve Linux üzerinde desteklenir".to_string())
+    }
+}
+
+#[tauri::command]
+fn stop_sos_listener(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        state.sos_listener.stop()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = state;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn is_sos_listening(state: tauri::State<'_, AppState>) -> bool {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        state.sos_listener.is_listening()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = state;
+        false
+    }
+}
+
+#[tauri::command]
+fn get_sos_signals(state: tauri::State<'_, AppState>) -> Vec<SosSignalEvent> {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        state.sos_listener.signals()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = state;
+        Vec::new()
+    }
+}
+
+#[tauri::command]
+fn clear_sos_signals(state: tauri::State<'_, AppState>) {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        state.sos_listener.clear();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = state;
+    }
+}
+
 fn create_real_adapter() -> Arc<dyn BluetoothAdapter + Send + Sync> {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
@@ -1276,6 +1350,8 @@ fn main() {
         peripheral: Arc::new(PlatformBlePeripheral::new()),
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         had_peripheral_client: Mutex::new(false),
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        sos_listener: Arc::new(PlatformSosListener::new()),
         central_connected: AtomicBool::new(false),
         encrypt_enabled: AtomicBool::new(true),
         identity,
@@ -1371,7 +1447,12 @@ fn main() {
             receive_messages,
             start_peripheral,
             stop_peripheral,
-            is_peripheral_advertising
+            is_peripheral_advertising,
+            start_sos_listener,
+            stop_sos_listener,
+            is_sos_listening,
+            get_sos_signals,
+            clear_sos_signals
         ])
         .run(tauri::generate_context!())
         .expect("failed to run tauri app");
@@ -1463,7 +1544,7 @@ mod tests {
             DecodedPacket::Handshake(pub_key) => pub_key,
             other => panic!("Unexpected reply packet: {other:?}"),
         };
-        let android_session_key = android_kx.derive_shared_key(&pc_pub);
+        let android_session_key = android_kx.derive_shared_key(&pc_pub).unwrap();
         assert_eq!(android_session_key, *pc_session_key.lock().unwrap());
         let android_sas = compute_sas_code(&android_kx.public_bytes(), &pc_pub, &android_session_key);
         assert_eq!(android_sas, *pc_sas.lock().unwrap());
@@ -1699,7 +1780,9 @@ mod tests {
             other => panic!("Expected SignedHandshake reply, got {other:?}"),
         };
         pc_hello.verify().unwrap();
-        let android_key = android_kx.derive_shared_key(&pc_hello.ephemeral_x25519_pub);
+        let android_key = android_kx
+            .derive_shared_key(&pc_hello.ephemeral_x25519_pub)
+            .unwrap();
         assert_eq!(android_key, *pc_session_key.lock().unwrap());
         let android_sas = compute_sas_code(
             &android_identity.public_bytes(),

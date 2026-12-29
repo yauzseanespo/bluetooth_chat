@@ -158,8 +158,30 @@ impl EncryptedHistoryStore {
         let mut blob = Vec::with_capacity(12 + ciphertext.len());
         blob.extend_from_slice(&nonce);
         blob.extend_from_slice(&ciphertext);
-        fs::write(&self.path, blob)
-            .map_err(|e| format!("Failed to write encrypted chat history: {e}"))
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("history.enc");
+        let tmp_path = self.path.with_file_name(format!(
+            ".{file_name}.{}.{}.tmp",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp_path)
+                .map_err(|e| format!("Failed to create temp encrypted history file: {e}"))?;
+            if let Err(e) = file.write_all(&blob).and_then(|()| file.sync_all()) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Failed to write temp encrypted history: {e}"));
+            }
+        }
+        if let Err(e) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to atomically replace encrypted history: {e}"));
+        }
+        Ok(())
     }
 
     pub fn load(&self) -> Result<Vec<ChatHistoryEntry>, String> {
@@ -175,7 +197,7 @@ impl EncryptedHistoryStore {
             .lock
             .lock()
             .map_err(|_| "History store mutex poisoned".to_string())?;
-        let mut entries = self.load_unlocked().unwrap_or_default();
+        let mut entries = self.load_unlocked()?;
         entries.push(entry);
         self.save_unlocked(&entries)
     }
