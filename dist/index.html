@@ -205,6 +205,26 @@
       display: block;
       border: 1px solid rgba(255, 255, 255, 0.18);
     }
+    .chat-audio-player {
+      margin-top: 6px;
+      display: block;
+      max-width: 240px;
+      height: 34px;
+    }
+    .voice-btn.recording {
+      background: #dc2626;
+      animation: pulseRec 1.1s infinite;
+    }
+    @keyframes pulseRec {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.65; }
+    }
+    .gps-copy-btn {
+      padding: 2px 6px;
+      font-size: 10px;
+      background: #1d4ed8;
+      margin-left: 6px;
+    }
     .composer {
       padding: 12px 16px;
       border-top: 1px solid var(--border);
@@ -343,7 +363,11 @@
       <section class="sos-panel" id="sosPanel">
         <div class="sos-panel-head">
           <span id="sosStatusTitle">🆘 Acil Durum (SOS) Pasif BLE Radarı — Kapalı</span>
-          <div style="display: flex; gap: 6px;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <label style="font-size: 11px; color: #fecaca; display: inline-flex; align-items: center; gap: 4px; cursor: pointer;">
+              <input type="checkbox" id="sosAlarmChk" checked />
+              🔔 Alarm
+            </label>
             <button type="button" id="sosListenBtn" style="padding: 4px 10px; font-size: 11px; background: #dc2626;">Pasif Dinlemeyi Başlat</button>
             <button type="button" id="sosClearBtn" style="padding: 4px 10px; font-size: 11px; background: #334155;">Temizle</button>
           </div>
@@ -354,6 +378,7 @@
               <tr>
                 <th>Durum</th>
                 <th>Not</th>
+                <th>Konum (GPS)</th>
                 <th>Pil %</th>
                 <th>RSSI</th>
                 <th>TTL (Hop)</th>
@@ -361,7 +386,7 @@
               </tr>
             </thead>
             <tbody id="sosTableBody">
-              <tr><td colspan="6" style="text-align: center; color: #94a3b8;">Henüz SOS sinyali yakalanmadı (0xFFFF / SOS1).</td></tr>
+              <tr><td colspan="7" style="text-align: center; color: #94a3b8;">Henüz SOS sinyali yakalanmadı (0xFFFF / SOS1 / SOS2).</td></tr>
             </tbody>
           </table>
         </div>
@@ -369,7 +394,8 @@
       <div class="messages" id="messages"></div>
       <form class="composer" id="chatForm">
         <input type="file" id="fileInput" style="display: none;" />
-        <button type="button" id="fileBtn" style="background: #334155;" title="Küçük dosya veya görsel gönder (maks. 14 KB)" disabled>📎 Dosya</button>
+        <button type="button" id="fileBtn" style="background: #334155;" title="Dosya veya fotoğraf gönder (fotoğraflar otomatik sıkıştırılır, maks. 256 KB)" disabled>📎 Dosya</button>
+        <button type="button" id="voiceBtn" class="voice-btn" style="background: #334155;" title="Şifreli sesli not kaydet (maks. 30 sn)" disabled>🎙️ Ses</button>
         <input type="text" id="msgInput" placeholder="Mesaj yazın..." disabled />
         <button type="submit" id="sendBtn" disabled>Gönder</button>
       </form>
@@ -378,7 +404,9 @@
 
   <script>
     const invoke = window.__TAURI__.tauri.invoke;
-    const MAX_BLE_FILE_BYTES = 14 * 1024;
+    const MAX_BLE_FILE_BYTES = 256 * 1024;
+    const TARGET_COMPRESSED_IMAGE_BYTES = 180 * 1024;
+    const MAX_VOICE_SECONDS = 30;
     const scanBtn = document.getElementById("scanBtn");
     const advBtn = document.getElementById("advBtn");
     const deviceList = document.getElementById("deviceList");
@@ -387,6 +415,7 @@
     const chatForm = document.getElementById("chatForm");
     const fileInput = document.getElementById("fileInput");
     const fileBtn = document.getElementById("fileBtn");
+    const voiceBtn = document.getElementById("voiceBtn");
     const msgInput = document.getElementById("msgInput");
     const sendBtn = document.getElementById("sendBtn");
     const pollBtn = document.getElementById("pollBtn");
@@ -417,14 +446,19 @@
       const waitingHandshake = encryptModeEl.checked && !isHandshakeReady;
       sendBtn.disabled = !hasPeer || waitingHandshake || mitmBlocked;
       fileBtn.disabled = !hasPeer || !encryptModeEl.checked || waitingHandshake || mitmBlocked;
+      voiceBtn.disabled = !hasPeer || !encryptModeEl.checked || waitingHandshake || mitmBlocked;
       if (mitmBlocked) {
         fileBtn.title = "MITM uyarısı: gönderim engellendi";
+        voiceBtn.title = "MITM uyarısı: sesli not engellendi";
       } else if (!encryptModeEl.checked) {
         fileBtn.title = "Dosya gönderimi yalnızca AES-256-GCM şifreli modda aktiftir";
+        voiceBtn.title = "Sesli not yalnızca AES-256-GCM şifreli modda aktiftir";
       } else if (hasPeer && waitingHandshake) {
         fileBtn.title = "X25519 el sıkışması tamamlandığında dosya gönderilebilir";
+        voiceBtn.title = "X25519 el sıkışması tamamlandığında sesli not gönderilebilir";
       } else {
-        fileBtn.title = "Küçük dosya veya görsel gönder (maks. 14 KB)";
+        fileBtn.title = "Dosya veya fotoğraf gönder (fotoğraflar otomatik sıkıştırılır, maks. 256 KB)";
+        voiceBtn.title = "Şifreli sesli not kaydet (maks. 30 sn)";
       }
     }
 
@@ -545,6 +579,14 @@
           img.alt = opts.filename || "görsel";
           div.appendChild(img);
         }
+        if (opts.audioDataUrl) {
+          const audio = document.createElement("audio");
+          audio.className = "chat-audio-player";
+          audio.controls = true;
+          audio.preload = "metadata";
+          audio.src = opts.audioDataUrl;
+          div.appendChild(audio);
+        }
         if (opts.savedPath) {
           const meta = document.createElement("span");
           meta.className = "file-meta";
@@ -588,7 +630,8 @@
               timestampMs: item.timestamp_ms,
               filename: item.attachment_name,
               savedPath: item.direction === "recv" ? item.attachment_path : null,
-              imageDataUrl: item.image_data_url
+              imageDataUrl: item.image_data_url,
+              audioDataUrl: item.audio_data_url
             });
           }
         }
@@ -702,6 +745,60 @@
       }
     });
 
+    function formatSizeLabel(bytes) {
+      return bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
+    }
+
+    function blobToDataUrl(blob) {
+      return new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(blob);
+      });
+    }
+
+    async function compressImageForBle(file) {
+      const imgUrl = URL.createObjectURL(file);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error("Görsel çözümlenemedi"));
+          el.src = imgUrl;
+        });
+        const maxDims = [1024, 720, 480, 320];
+        const qualities = [0.82, 0.68, 0.52, 0.38];
+        let bestBlob = null;
+        for (const maxDim of maxDims) {
+          const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+          const w = Math.max(1, Math.round(img.width * scale));
+          const h = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0, w, h);
+          for (const q of qualities) {
+            const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", q));
+            if (!blob) continue;
+            bestBlob = blob;
+            if (blob.size <= TARGET_COMPRESSED_IMAGE_BYTES) {
+              const base = file.name.replace(/\.[^.]+$/, "") || "foto";
+              return { blob, filename: `${base}.jpg`, compressed: true };
+            }
+          }
+        }
+        if (bestBlob && bestBlob.size <= MAX_BLE_FILE_BYTES) {
+          const base = file.name.replace(/\.[^.]+$/, "") || "foto";
+          return { blob: bestBlob, filename: `${base}.jpg`, compressed: true };
+        }
+        return null;
+      } finally {
+        URL.revokeObjectURL(imgUrl);
+      }
+    }
+
     fileBtn.addEventListener("click", () => {
       if (!selectedDevice && !isAdvertising) return;
       fileInput.value = "";
@@ -716,34 +813,146 @@
         addMsg("Boş dosya gönderilemez.", "sys");
         return;
       }
-      if (file.size > MAX_BLE_FILE_BYTES) {
-        addMsg(`Dosya çok büyük (${file.size} B). BLE üzerinden tek seferde en fazla 14 KB gönderilebilir.`, "sys");
-        return;
-      }
       try {
-        const buf = await file.arrayBuffer();
-        const bytes = Array.from(new Uint8Array(buf));
-        let previewUrl = null;
-        if (file.type && file.type.startsWith("image/")) {
-          previewUrl = await new Promise((resolve) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(reader.result);
-            reader.onerror = () => resolve(null);
-            reader.readAsDataURL(file);
-          });
+        let sendBlob = file;
+        let sendName = file.name;
+        let compressionNote = "";
+        const isImage = Boolean(file.type && file.type.startsWith("image/"));
+
+        if (isImage && file.size > TARGET_COMPRESSED_IMAGE_BYTES) {
+          const compressed = await compressImageForBle(file);
+          if (!compressed) {
+            addMsg(`Fotoğraf sıkıştırılsa da ${MAX_BLE_FILE_BYTES / 1024} KB sınırını aşıyor.`, "sys");
+            return;
+          }
+          sendBlob = compressed.blob;
+          sendName = compressed.filename;
+          compressionNote = ` (${formatSizeLabel(file.size)} → ${formatSizeLabel(sendBlob.size)})`;
+        } else if (file.size > MAX_BLE_FILE_BYTES) {
+          addMsg(`Dosya çok büyük (${formatSizeLabel(file.size)}). BLE üzerinden tek seferde en fazla ${MAX_BLE_FILE_BYTES / 1024} KB gönderilebilir.`, "sys");
+          return;
         }
+
+        const buf = await sendBlob.arrayBuffer();
+        const bytes = Array.from(new Uint8Array(buf));
+        const previewUrl = isImage ? await blobToDataUrl(sendBlob) : null;
+        const audioUrl = !isImage && file.type && file.type.startsWith("audio/")
+          ? await blobToDataUrl(sendBlob)
+          : null;
+
         const cleanName = await invoke("send_file", {
-          filename: file.name,
+          filename: sendName,
           data: bytes,
           encrypted: encryptModeEl.checked,
           useMock: mockModeEl.checked
         });
-        addMsg(`📎 ${cleanName} (${file.size} B)`, "sent", {
+        const icon = audioUrl ? "🎙️" : (isImage ? "📷" : "📎");
+        addMsg(`${icon} ${cleanName} (${formatSizeLabel(bytes.length)})${compressionNote}`, "sent", {
           filename: cleanName,
-          imageDataUrl: previewUrl
+          imageDataUrl: previewUrl,
+          audioDataUrl: audioUrl
         });
       } catch (err) {
         addMsg(`Dosya gönderme hatası: ${err}`, "sys");
+      }
+    });
+
+    // --- Encrypted Voice Note Recorder ---
+    let mediaRecorder = null;
+    let voiceChunks = [];
+    let voiceStream = null;
+    let voiceStartedAt = 0;
+    let voiceTickTimer = null;
+
+    function resetVoiceUi() {
+      if (voiceTickTimer) {
+        clearInterval(voiceTickTimer);
+        voiceTickTimer = null;
+      }
+      if (voiceStream) {
+        voiceStream.getTracks().forEach((t) => t.stop());
+        voiceStream = null;
+      }
+      mediaRecorder = null;
+      voiceChunks = [];
+      voiceBtn.classList.remove("recording");
+      voiceBtn.textContent = "🎙️ Ses";
+      voiceBtn.style.background = "#334155";
+    }
+
+    voiceBtn.addEventListener("click", async () => {
+      if (mediaRecorder && mediaRecorder.state === "recording") {
+        mediaRecorder.stop();
+        return;
+      }
+      if (!selectedDevice && !isAdvertising) return;
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+        addMsg("Bu ortamda mikrofon/MediaRecorder desteği bulunamadı.", "sys");
+        return;
+      }
+      try {
+        voiceStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const candidates = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus", "audio/webm"];
+        const chosenMime = candidates.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+        const recOpts = chosenMime
+          ? { mimeType: chosenMime, audioBitsPerSecond: 24000 }
+          : { audioBitsPerSecond: 24000 };
+        mediaRecorder = new MediaRecorder(voiceStream, recOpts);
+        voiceChunks = [];
+        voiceStartedAt = Date.now();
+
+        mediaRecorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) voiceChunks.push(ev.data);
+        };
+        mediaRecorder.onstop = async () => {
+          const durationSec = Math.max(1, Math.round((Date.now() - voiceStartedAt) / 1000));
+          const mimeType = (mediaRecorder && mediaRecorder.mimeType) || chosenMime || "audio/webm";
+          const ext = mimeType.includes("mp4") ? "m4a" : (mimeType.includes("ogg") ? "ogg" : "webm");
+          const blob = new Blob(voiceChunks, { type: mimeType });
+          resetVoiceUi();
+          if (blob.size === 0) {
+            addMsg("Boş ses kaydı iptal edildi.", "sys");
+            return;
+          }
+          if (blob.size > MAX_BLE_FILE_BYTES) {
+            addMsg(`Ses kaydı çok büyük (${formatSizeLabel(blob.size)} > ${MAX_BLE_FILE_BYTES / 1024} KB). Daha kısa kaydedin.`, "sys");
+            return;
+          }
+          try {
+            const filename = `voice_${Date.now()}.${ext}`;
+            const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
+            const audioUrl = await blobToDataUrl(blob);
+            const cleanName = await invoke("send_file", {
+              filename,
+              data: bytes,
+              encrypted: encryptModeEl.checked,
+              useMock: mockModeEl.checked
+            });
+            addMsg(`🎙️ Sesli not (${durationSec} sn • ${formatSizeLabel(bytes.length)})`, "sent", {
+              filename: cleanName,
+              audioDataUrl: audioUrl
+            });
+          } catch (err) {
+            addMsg(`Sesli not gönderme hatası: ${err}`, "sys");
+          }
+        };
+
+        mediaRecorder.start(250);
+        voiceBtn.classList.add("recording");
+        voiceBtn.style.background = "#dc2626";
+        voiceBtn.textContent = "⏹️ 0:00";
+        voiceTickTimer = setInterval(() => {
+          const sec = Math.floor((Date.now() - voiceStartedAt) / 1000);
+          const mm = Math.floor(sec / 60);
+          const ss = String(sec % 60).padStart(2, "0");
+          voiceBtn.textContent = `⏹️ ${mm}:${ss}`;
+          if (sec >= MAX_VOICE_SECONDS && mediaRecorder && mediaRecorder.state === "recording") {
+            mediaRecorder.stop();
+          }
+        }, 250);
+      } catch (err) {
+        resetVoiceUi();
+        addMsg(`Mikrofon açılamadı: ${err}`, "sys");
       }
     });
 
@@ -812,10 +1021,12 @@
         count++;
       }
       for (const f of files) {
-        addMsg(`📎 ${f.filename} (${f.size} B)`, "recv", {
+        const icon = f.audio_data_url ? "🎙️" : (f.image_data_url ? "📷" : "📎");
+        addMsg(`${icon} ${f.filename} (${formatSizeLabel(f.size)})`, "recv", {
           filename: f.filename,
           savedPath: f.saved_path,
-          imageDataUrl: f.image_data_url
+          imageDataUrl: f.image_data_url,
+          audioDataUrl: f.audio_data_url
         });
         count++;
       }
@@ -875,10 +1086,42 @@
     const sosCountBadge = document.getElementById("sosCountBadge");
     const sosPanel = document.getElementById("sosPanel");
     const sosStatusTitle = document.getElementById("sosStatusTitle");
+    const sosAlarmChk = document.getElementById("sosAlarmChk");
     const sosListenBtn = document.getElementById("sosListenBtn");
     const sosClearBtn = document.getElementById("sosClearBtn");
     const sosTableBody = document.getElementById("sosTableBody");
     let isSosListening = false;
+    const alertedSosIds = new Set();
+
+    function playSosAlertTone() {
+      if (!sosAlarmChk || !sosAlarmChk.checked) return;
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        [0, 0.22].forEach((offset) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = "sine";
+          osc.frequency.value = 880;
+          gain.gain.setValueAtTime(0.18, ctx.currentTime + offset);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + offset + 0.16);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(ctx.currentTime + offset);
+          osc.stop(ctx.currentTime + offset + 0.17);
+        });
+        setTimeout(() => ctx.close().catch(() => {}), 700);
+      } catch (_) {}
+    }
+
+    window.copySosCoords = function (coordText) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(coordText).then(() => {
+          addMsg(`📍 SOS koordinatı panoya kopyalandı: ${coordText}`, "sys");
+        }).catch(() => {});
+      }
+    };
 
     function rssiProximity(rssi) {
       if (rssi >= -60) return "Çok Yakın";
@@ -899,32 +1142,46 @@
       const list = Array.isArray(signals) ? signals : [];
       sosCountBadge.textContent = String(list.length);
       if (list.length === 0) {
-        sosTableBody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #94a3b8;">Henüz SOS sinyali yakalanmadı (0xFFFF / SOS1).</td></tr>';
+        sosTableBody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: #94a3b8;">Henüz SOS sinyali yakalanmadı (0xFFFF / SOS1 / SOS2).</td></tr>';
         return;
       }
+      let shouldBeep = false;
       const now = Date.now();
       sosTableBody.innerHTML = list.map((s) => {
         const ageSec = Math.max(0, Math.floor((now - (s.last_seen_ms || now)) / 1000));
         const timeStr = new Date(s.last_seen_ms || now).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
         const safeOnly = (s.status_flags & 0x08) !== 0 && (s.status_flags & 0x07) === 0;
+        if (!safeOnly && !alertedSosIds.has(s.msg_id)) {
+          alertedSosIds.add(s.msg_id);
+          shouldBeep = true;
+        }
         const hops = Math.max(0, 3 - (s.ttl || 0));
         const noteDisplay = s.note && s.note.trim() ? escapeHtml(s.note) : `<span style="color:#64748b;">(not yok)</span>`;
+        const hasGps = typeof s.lat === "number" && typeof s.lon === "number" && Number.isFinite(s.lat) && Number.isFinite(s.lon);
+        const coordStr = hasGps ? `${s.lat.toFixed(5)}, ${s.lon.toFixed(5)}` : "";
+        const gpsCell = hasGps
+          ? `📍 ${escapeHtml(coordStr)}<button type="button" class="gps-copy-btn" onclick="copySosCoords('${escapeHtml(coordStr)}')">Kopyala</button>`
+          : `<span style="color:#64748b;">—</span>`;
         return `<tr>
           <td><span class="sos-badge ${safeOnly ? "safe" : ""}">${escapeHtml(s.status_text)}</span></td>
           <td>${noteDisplay}</td>
+          <td>${gpsCell}</td>
           <td>🔋 ${Number(s.battery)}%</td>
           <td>${Number(s.rssi)} dBm (${rssiProximity(Number(s.rssi))})</td>
           <td>TTL ${Number(s.ttl)} (${hops} hop)</td>
           <td>${timeStr} (${ageSec} sn önce)</td>
         </tr>`;
       }).join("");
+      if (shouldBeep) {
+        playSosAlertTone();
+      }
     }
 
     function updateSosUiState(active) {
       isSosListening = Boolean(active);
       sosToggleBtn.classList.toggle("listening", isSosListening);
       sosStatusTitle.textContent = isSosListening
-        ? "🆘 Acil Durum (SOS) Pasif BLE Radarı — Dinleniyor (0xFFFF / SOS1)"
+        ? "🆘 Acil Durum (SOS) Pasif BLE Radarı — Dinleniyor (0xFFFF / SOS1 + SOS2 GPS)"
         : "🆘 Acil Durum (SOS) Pasif BLE Radarı — Kapalı";
       sosListenBtn.textContent = isSosListening ? "Dinlemeyi Durdur" : "Pasif Dinlemeyi Başlat";
       sosListenBtn.style.background = isSosListening ? "#475569" : "#dc2626";
@@ -964,6 +1221,7 @@
     sosClearBtn.addEventListener("click", async () => {
       try {
         await invoke("clear_sos_signals");
+        alertedSosIds.clear();
         renderSosSignals([]);
       } catch (_) {}
     });

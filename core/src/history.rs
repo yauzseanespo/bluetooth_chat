@@ -71,6 +71,28 @@ pub fn detect_image_mime(filename: &str) -> Option<&'static str> {
     }
 }
 
+/// Returns an audio MIME type if `filename` has a supported voice-note / audio extension.
+pub fn detect_audio_mime(filename: &str) -> Option<&'static str> {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".m4a") || lower.ends_with(".mp4") {
+        Some("audio/mp4")
+    } else if lower.ends_with(".aac") {
+        Some("audio/aac")
+    } else if lower.ends_with(".webm") {
+        Some("audio/webm")
+    } else if lower.ends_with(".ogg") || lower.ends_with(".opus") {
+        Some("audio/ogg")
+    } else if lower.ends_with(".wav") {
+        Some("audio/wav")
+    } else if lower.ends_with(".mp3") {
+        Some("audio/mpeg")
+    } else if lower.ends_with(".3gp") {
+        Some("audio/3gpp")
+    } else {
+        None
+    }
+}
+
 /// One persisted chat message or file transfer record stored encrypted on disk.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatHistoryEntry {

@@ -107,4 +107,55 @@ class SosProtocolTest {
         assertTrue(cache.shouldRelay(4, 3)) // evicts 1
         assertTrue(cache.shouldRelay(1, 3))
     }
+
+    @Test
+    fun sos2GpsWireVectorMatchesRustAndPreservesThroughRelay() {
+        val loc = SosProtocol.SosLocation(41.0082, 28.9784)
+        assertTrue(loc.isValid())
+        val pkt = SosProtocol.SosPacket(
+            msgId = 0x5678,
+            ttl = 3,
+            statusFlags = SosProtocol.FLAG_TRAPPED or SosProtocol.FLAG_MEDICAL_WATER,
+            battery = 42,
+            note = "Şükrü1234",
+            location = loc
+        )
+        val raw = SosProtocol.encode(pkt)
+        assertEquals(24, raw.size)
+        assertTrue(raw.size <= SosProtocol.SOS_MAX_PAYLOAD_BYTES)
+        assertEquals("SOS2", String(raw, 0, 4, Charsets.UTF_8))
+        // Must match Rust `sos2_gps_encode_decode_fixed_wire_vector_and_relay` byte-for-byte!
+        assertArrayEquals(
+            byteArrayOf(0xBA.toByte(), 0x52, 0xA1.toByte(), 0x94.toByte(), 0x9B.toByte(), 0x5B),
+            raw.copyOfRange(9, 15)
+        )
+
+        val decoded = SosProtocol.decode(raw)
+        assertNotNull(decoded)
+        assertEquals(0x5678, decoded!!.msgId)
+        assertEquals(3, decoded.ttl)
+        assertEquals(42, decoded.battery)
+        assertEquals("Şükrü1", decoded.note)
+        assertEquals(9, decoded.note.toByteArray(Charsets.UTF_8).size)
+        assertNotNull(decoded.location)
+        assertEquals(41.0082, decoded.location!!.lat, 0.00002)
+        assertEquals(28.9784, decoded.location!!.lon, 0.00003)
+
+        // Relay preserves GPS coordinates
+        val relayed = SosProtocol.decrementTtl(decoded)
+        assertNotNull(relayed)
+        assertEquals(2, relayed!!.ttl)
+        assertEquals(decoded.location, relayed.location)
+
+        // Emergency flag helper
+        assertTrue(SosProtocol.isEmergencyFlags(SosProtocol.FLAG_TRAPPED))
+        assertFalse(SosProtocol.isEmergencyFlags(SosProtocol.FLAG_SAFE))
+        assertTrue(SosProtocol.isEmergencyFlags(SosProtocol.FLAG_SAFE or SosProtocol.FLAG_INJURED))
+
+        // Reject truncated SOS2 (< 15B) and out-of-range coordinates
+        assertNull(SosProtocol.decode("SOS2\u0000\u0001\u0003\u0001\u0032\u0001\u0002".toByteArray()))
+        assertFalse(SosProtocol.SosLocation(91.0, 0.0).isValid())
+        assertFalse(SosProtocol.SosLocation(0.0, -181.0).isValid())
+        assertFalse(SosProtocol.SosLocation(Double.NaN, 29.0).isValid())
+    }
 }

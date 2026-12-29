@@ -5,14 +5,15 @@ use crate::encryption::HandshakeHello;
 /// Header size in bytes: flags (1) + seq_index (2 LE) + total_chunks (2 LE).
 pub const FRAME_HEADER_SIZE: usize = 5;
 
-/// Maximum number of chunks allowed in a single framed message (protects against malformed headers).
-pub const MAX_FRAME_CHUNKS: u16 = 1024;
+/// Maximum number of chunks allowed in a single framed message (protects against malformed headers
+/// while supporting up to 256 KiB encrypted media transfers even at fallback 20-byte ATT MTU).
+pub const MAX_FRAME_CHUNKS: u16 = 20_000;
 
 /// Default reassembly inactivity timeout before discarding an incomplete multi-chunk message.
-pub const DEFAULT_ASSEMBLER_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_ASSEMBLER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum total duration allowed for assembling a single multi-chunk message.
-pub const MAX_ASSEMBLY_DURATION: Duration = Duration::from_secs(60);
+pub const MAX_ASSEMBLY_DURATION: Duration = Duration::from_secs(180);
 
 /// 1-byte protocol prefix after frame reassembly: `0x01 || 32-byte X25519 Public Key`.
 pub const PACKET_TYPE_HANDSHAKE: u8 = 0x01;
@@ -26,9 +27,10 @@ pub const PACKET_TYPE_ENCRYPTED_FILE: u8 = 0x03;
 /// 1-byte protocol prefix after frame reassembly: `0x04 || 32-byte Ed25519 Identity Pub || 32-byte X25519 Ephemeral Pub || 64-byte Ed25519 Signature` (129 bytes).
 pub const PACKET_TYPE_SIGNED_HANDSHAKE: u8 = 0x04;
 
-/// Maximum raw file size (14 KiB) transferable in a single framed BLE message so that even
-/// at the default 20-byte ATT MTU (`15` payload bytes/frame) total chunks stay well below `MAX_FRAME_CHUNKS` (1024).
-pub const MAX_TRANSFER_FILE_BYTES: usize = 14 * 1024;
+/// Maximum raw file/media size (256 KiB) transferable in a single framed BLE message.
+/// Fits comfortably below `MAX_FRAME_CHUNKS` (20,000) even at fallback 20-byte ATT MTU (`15` payload bytes/frame)
+/// and transfers in a few seconds at negotiated MTU (185–244 bytes).
+pub const MAX_TRANSFER_FILE_BYTES: usize = 256 * 1024;
 
 /// Sanitizes an untrusted filename, stripping directory components and unsafe characters.
 pub fn sanitize_filename(name: &str) -> String {

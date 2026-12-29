@@ -23,7 +23,8 @@ object CryptoAndFraming {
     const val PACKET_TYPE_ENCRYPTED_MSG: Byte = 0x02
     const val PACKET_TYPE_ENCRYPTED_FILE: Byte = 0x03
     const val PACKET_TYPE_SIGNED_HANDSHAKE: Byte = 0x04
-    const val MAX_TRANSFER_FILE_BYTES: Int = 14 * 1024
+    const val MAX_TRANSFER_FILE_BYTES: Int = 256 * 1024
+    const val TARGET_COMPRESSED_IMAGE_BYTES: Int = 180 * 1024
     const val CHAT_MANUFACTURER_ID: Int = 0xFFFF
     val CHAT_MANUFACTURER_MAGIC: ByteArray = "BCHT".toByteArray(Charsets.UTF_8)
     private const val FLAG_LAST_CHUNK: Byte = 0x01
@@ -246,8 +247,26 @@ object CryptoAndFraming {
             lower.endsWith(".jpg") ||
             lower.endsWith(".jpeg") ||
             lower.endsWith(".gif") ||
-            lower.endsWith(".webp")
+            lower.endsWith(".webp") ||
+            lower.endsWith(".bmp") ||
+            lower.endsWith(".heic")
     }
+
+    fun isSupportedAudioFilename(filename: String): Boolean {
+        val lower = filename.trim().lowercase(Locale.US)
+        return lower.endsWith(".m4a") ||
+            lower.endsWith(".mp4") ||
+            lower.endsWith(".aac") ||
+            lower.endsWith(".webm") ||
+            lower.endsWith(".ogg") ||
+            lower.endsWith(".opus") ||
+            lower.endsWith(".wav") ||
+            lower.endsWith(".mp3") ||
+            lower.endsWith(".3gp")
+    }
+
+    fun formatByteSize(bytes: Int): String =
+        if (bytes >= 1024) String.format(Locale.US, "%.1f KB", bytes / 1024.0) else "$bytes B"
 
     fun computeTransferPercent(completedFrames: Int, totalFrames: Int): Int {
         if (totalFrames <= 0 || completedFrames <= 0) return 0
@@ -649,11 +668,11 @@ object CryptoAndFraming {
 }
 
 class FrameAssembler(
-    private val timeoutMs: Long = 5_000L,
-    private val maxTotalDurationMs: Long = 60_000L
+    private val timeoutMs: Long = 10_000L,
+    private val maxTotalDurationMs: Long = 180_000L
 ) {
     companion object {
-        const val MAX_FRAME_CHUNKS = 1024
+        const val MAX_FRAME_CHUNKS = 20_000
     }
 
     private var expectedTotal: Int? = null

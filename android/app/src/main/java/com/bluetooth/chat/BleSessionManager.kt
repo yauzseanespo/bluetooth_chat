@@ -17,6 +17,8 @@ import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -42,7 +44,8 @@ data class ChatBubbleItem(
     val timeStr: String,
     val type: BubbleType,
     val text: String,
-    val imagePath: String? = null
+    val imagePath: String? = null,
+    val audioPath: String? = null
 )
 
 enum class UiConnectionState {
@@ -375,10 +378,17 @@ object BleSessionManager {
         text: String,
         persist: Boolean,
         imagePath: String? = null,
+        audioPath: String? = null,
         historyPrefix: String? = null
     ) {
         val ts = LocalTime.now().format(TIME_FMT)
-        val item = ChatBubbleItem(timeStr = ts, type = type, text = text, imagePath = imagePath)
+        val item = ChatBubbleItem(
+            timeStr = ts,
+            type = type,
+            text = text,
+            imagePath = imagePath,
+            audioPath = audioPath
+        )
         synchronized(historyLock) {
             chatItems.add(item)
             while (chatItems.size > 300) {
@@ -1258,11 +1268,23 @@ object BleSessionManager {
                     } else {
                         null
                     }
+                    val audioPath = if (CryptoAndFraming.isSupportedAudioFilename(decoded.filename)) {
+                        dest.absolutePath
+                    } else {
+                        null
+                    }
+                    val icon = when {
+                        audioPath != null -> "🎙️"
+                        previewPath != null -> "📷"
+                        else -> "📎"
+                    }
+                    val sizeLabel = CryptoAndFraming.formatByteSize(decoded.data.size)
                     appendBubble(
                         type = BubbleType.RECV,
-                        text = "📎 ${decoded.filename} (${decoded.data.size} B)",
+                        text = "$icon ${decoded.filename} ($sizeLabel)",
                         persist = true,
                         imagePath = previewPath,
+                        audioPath = audioPath,
                         historyPrefix = "Karşı (Dosya): "
                     )
                 } catch (e: SecurityException) {
@@ -1979,6 +2001,63 @@ object BleSessionManager {
         return uri.lastPathSegment ?: "dosya.bin"
     }
 
+    private fun compressImageBytesForBle(rawImageBytes: ByteArray): ByteArray? {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawImageBytes, 0, rawImageBytes.size, boundsOpts)
+        val srcW = boundsOpts.outWidth
+        val srcH = boundsOpts.outHeight
+        if (srcW <= 0 || srcH <= 0) return null
+
+        var sample = 1
+        while (maxOf(srcW / sample, srcH / sample) > 1280) {
+            sample *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val baseBitmap = BitmapFactory.decodeByteArray(rawImageBytes, 0, rawImageBytes.size, decodeOpts)
+            ?: return null
+
+        val maxDims = intArrayOf(1024, 720, 480, 320)
+        val qualities = intArrayOf(82, 68, 52, 38)
+        var bestBytes: ByteArray? = null
+        try {
+            for (maxDim in maxDims) {
+                val curMax = maxOf(baseBitmap.width, baseBitmap.height).coerceAtLeast(1)
+                val scaled = if (curMax > maxDim) {
+                    val ratio = maxDim.toFloat() / curMax.toFloat()
+                    val w = (baseBitmap.width * ratio).toInt().coerceAtLeast(1)
+                    val h = (baseBitmap.height * ratio).toInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(baseBitmap, w, h, true)
+                } else {
+                    baseBitmap
+                }
+                try {
+                    for (q in qualities) {
+                        val baos = ByteArrayOutputStream()
+                        scaled.compress(Bitmap.CompressFormat.JPEG, q, baos)
+                        val compressed = baos.toByteArray()
+                        bestBytes = compressed
+                        if (compressed.size <= CryptoAndFraming.TARGET_COMPRESSED_IMAGE_BYTES) {
+                            return compressed
+                        }
+                    }
+                } finally {
+                    if (scaled !== baseBitmap) {
+                        scaled.recycle()
+                    }
+                }
+            }
+        } finally {
+            baseBitmap.recycle()
+        }
+        return bestBytes?.takeIf { it.size <= CryptoAndFraming.MAX_TRANSFER_FILE_BYTES }
+    }
+
+    private fun replaceExtensionWithJpg(filename: String): String {
+        val dot = filename.lastIndexOf('.')
+        val stem = if (dot > 0) filename.substring(0, dot) else filename
+        return "${stem.ifBlank { "foto" }}.jpg"
+    }
+
     fun sendFileUri(uri: Uri) {
         if (isMitmBlocked) {
             appendBubble(
@@ -2006,39 +2085,176 @@ object BleSessionManager {
             return
         }
 
-        try {
-            val rawName = queryDisplayName(uri)
-            val cleanName = CryptoAndFraming.sanitizeFilename(rawName)
-            val maxBytes = CryptoAndFraming.MAX_TRANSFER_FILE_BYTES
-            val out = ByteArrayOutputStream()
-            appContext.contentResolver.openInputStream(uri)?.use { input ->
-                val buf = ByteArray(4096)
-                var total = 0
-                while (true) {
-                    val read = input.read(buf)
-                    if (read <= 0) break
-                    total += read
-                    if (total > maxBytes) {
+        Thread {
+            try {
+                val rawName = queryDisplayName(uri)
+                var cleanName = CryptoAndFraming.sanitizeFilename(rawName)
+                val mimeType = try {
+                    appContext.contentResolver.getType(uri)
+                } catch (_: Exception) {
+                    null
+                }
+                val isImage = (mimeType?.startsWith("image/", ignoreCase = true) == true) ||
+                    CryptoAndFraming.isSupportedImageFilename(cleanName)
+                val isAudio = !isImage && (
+                    (mimeType?.startsWith("audio/", ignoreCase = true) == true) ||
+                        CryptoAndFraming.isSupportedAudioFilename(cleanName)
+                    )
+
+                val maxBytes = CryptoAndFraming.MAX_TRANSFER_FILE_BYTES
+                val readCapBytes = if (isImage) 25 * 1024 * 1024 else maxBytes
+                val out = ByteArrayOutputStream()
+                appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > readCapBytes) {
+                            val limitMsg = if (isImage) {
+                                "Sistem: Fotoğraf çok büyük (> 25 MB)."
+                            } else {
+                                "Sistem: Dosya çok büyük (> ${maxBytes / 1024} KB). BLE üzerinden tek seferde en fazla ${maxBytes / 1024} KB gönderilebilir."
+                            }
+                            appendBubble(BubbleType.SYS, limitMsg, persist = false)
+                            return@Thread
+                        }
+                        out.write(buf, 0, read)
+                    }
+                } ?: run {
+                    appendBubble(BubbleType.SYS, "Sistem: Seçilen dosya okunamadı.", persist = false)
+                    return@Thread
+                }
+
+                val originalBytes = out.toByteArray()
+                if (originalBytes.isEmpty()) {
+                    appendBubble(BubbleType.SYS, "Sistem: Boş dosya gönderilemez.", persist = false)
+                    return@Thread
+                }
+
+                var finalBytes = originalBytes
+                var compressionNote = ""
+                if (isImage && originalBytes.size > CryptoAndFraming.TARGET_COMPRESSED_IMAGE_BYTES) {
+                    val compressed = compressImageBytesForBle(originalBytes)
+                    if (compressed == null) {
                         appendBubble(
                             BubbleType.SYS,
-                            "Sistem: Dosya çok büyük (> 14 KB). BLE üzerinden tek seferde en fazla 14 KB gönderilebilir.",
+                            "Sistem: Fotoğraf sıkıştırılamadı veya ${maxBytes / 1024} KB sınırını aşıyor.",
                             persist = false
                         )
-                        return
+                        return@Thread
                     }
-                    out.write(buf, 0, read)
+                    finalBytes = compressed
+                    cleanName = replaceExtensionWithJpg(cleanName)
+                    compressionNote = " (${CryptoAndFraming.formatByteSize(originalBytes.size)} → ${CryptoAndFraming.formatByteSize(finalBytes.size)})"
+                } else if (finalBytes.size > maxBytes) {
+                    appendBubble(
+                        BubbleType.SYS,
+                        "Sistem: Dosya çok büyük (${CryptoAndFraming.formatByteSize(finalBytes.size)} > ${maxBytes / 1024} KB).",
+                        persist = false
+                    )
+                    return@Thread
                 }
-            } ?: run {
-                appendBubble(BubbleType.SYS, "Sistem: Seçilen dosya okunamadı.", persist = false)
-                return
-            }
 
-            val bytes = out.toByteArray()
+                val activeKey = sessionKey
+                if (isMitmBlocked || !hasActiveTransport() || activeKey == null) {
+                    appendBubble(BubbleType.SYS, "Sistem: Bağlantı hazır değil, dosya gönderilemedi.", persist = false)
+                    return@Thread
+                }
+
+                val pkt = CryptoAndFraming.encodeEncryptedFilePacket(
+                    activeKey,
+                    txSeq.incrementAndGet(),
+                    cleanName,
+                    finalBytes
+                )
+                val frames = CryptoAndFraming.chunkMessage(pkt, negotiatedPacketSize)
+                val previewPath = if (isImage) {
+                    try {
+                        val previewDir = File(appContext.cacheDir, "sent_previews")
+                        previewDir.mkdirs()
+                        val previewFile = File(previewDir, "${System.currentTimeMillis()}_$cleanName")
+                        previewFile.writeBytes(finalBytes)
+                        previewFile.absolutePath
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    null
+                }
+                val audioPath = if (isAudio) {
+                    try {
+                        val audioDir = File(appContext.cacheDir, "sent_audio")
+                        audioDir.mkdirs()
+                        val audioFile = File(audioDir, "${System.currentTimeMillis()}_$cleanName")
+                        audioFile.writeBytes(finalBytes)
+                        audioFile.absolutePath
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    null
+                }
+
+                val icon = when {
+                    isAudio -> "🎙️"
+                    isImage -> "📷"
+                    else -> "📎"
+                }
+                val sizeLabel = CryptoAndFraming.formatByteSize(finalBytes.size)
+                enqueueFrames(frames, transferLabel = cleanName)
+                appendBubble(
+                    type = BubbleType.SENT,
+                    text = "$icon $cleanName ($sizeLabel)$compressionNote",
+                    persist = true,
+                    imagePath = previewPath,
+                    audioPath = audioPath,
+                    historyPrefix = "Ben (Dosya): "
+                )
+            } catch (e: Exception) {
+                appendBubble(BubbleType.SYS, "Dosya gönderme hatası: ${e.message}", persist = false)
+            }
+        }.start()
+    }
+
+    fun sendVoiceNote(recordedFile: File, durationSec: Int) {
+        if (isMitmBlocked) {
+            appendBubble(
+                BubbleType.SYS,
+                "🚨 Kimlik anahtarı uyuşmazlığı (MITM uyarısı) nedeniyle sesli not engellendi.",
+                persist = false
+            )
+            return
+        }
+        val key = sessionKey
+        if (!hasActiveTransport() || key == null) {
+            appendBubble(
+                BubbleType.SYS,
+                "Sistem: Sesli not göndermek için şifreli bağlantı gerekir.",
+                persist = false
+            )
+            return
+        }
+
+        try {
+            if (!recordedFile.exists()) return
+            val bytes = recordedFile.readBytes()
             if (bytes.isEmpty()) {
-                appendBubble(BubbleType.SYS, "Sistem: Boş dosya gönderilemez.", persist = false)
+                appendBubble(BubbleType.SYS, "Sistem: Boş ses kaydı iptal edildi.", persist = false)
+                return
+            }
+            val maxBytes = CryptoAndFraming.MAX_TRANSFER_FILE_BYTES
+            if (bytes.size > maxBytes) {
+                appendBubble(
+                    BubbleType.SYS,
+                    "Sistem: Sesli not çok büyük (${CryptoAndFraming.formatByteSize(bytes.size)} > ${maxBytes / 1024} KB). Daha kısa kaydedin.",
+                    persist = false
+                )
                 return
             }
 
+            val cleanName = CryptoAndFraming.sanitizeFilename(recordedFile.name)
             val pkt = CryptoAndFraming.encodeEncryptedFilePacket(
                 key,
                 txSeq.incrementAndGet(),
@@ -2046,29 +2262,28 @@ object BleSessionManager {
                 bytes
             )
             val frames = CryptoAndFraming.chunkMessage(pkt, negotiatedPacketSize)
-            val previewPath = if (CryptoAndFraming.isSupportedImageFilename(cleanName)) {
-                try {
-                    val previewDir = File(appContext.cacheDir, "sent_previews")
-                    previewDir.mkdirs()
-                    val previewFile = File(previewDir, "${System.currentTimeMillis()}_$cleanName")
-                    previewFile.writeBytes(bytes)
-                    previewFile.absolutePath
-                } catch (_: Exception) {
-                    null
-                }
-            } else {
-                null
+            val savedPath = try {
+                val audioDir = File(appContext.cacheDir, "sent_audio")
+                audioDir.mkdirs()
+                val copyFile = File(audioDir, cleanName)
+                copyFile.writeBytes(bytes)
+                copyFile.absolutePath
+            } catch (_: Exception) {
+                recordedFile.absolutePath
             }
-            enqueueFrames(frames, transferLabel = cleanName)
+
+            val secs = durationSec.coerceAtLeast(1)
+            val sizeLabel = CryptoAndFraming.formatByteSize(bytes.size)
+            enqueueFrames(frames, transferLabel = "Sesli not (${secs}sn)")
             appendBubble(
                 type = BubbleType.SENT,
-                text = "📎 $cleanName (${bytes.size} B)",
+                text = "🎙️ Sesli not ($secs sn • $sizeLabel)",
                 persist = true,
-                imagePath = previewPath,
+                audioPath = savedPath,
                 historyPrefix = "Ben (Dosya): "
             )
         } catch (e: Exception) {
-            appendBubble(BubbleType.SYS, "Dosya gönderme hatası: ${e.message}", persist = false)
+            appendBubble(BubbleType.SYS, "Sesli not gönderme hatası: ${e.message}", persist = false)
         }
     }
 

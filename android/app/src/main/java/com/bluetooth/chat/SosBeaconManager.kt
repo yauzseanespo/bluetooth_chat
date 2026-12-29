@@ -1,5 +1,6 @@
 package com.bluetooth.chat
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.AdvertiseCallback
@@ -14,10 +15,20 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationManager
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import java.security.SecureRandom
 
 data class SosSignalItem(
@@ -36,6 +47,7 @@ data class SosUiState(
     val ownPacket: SosProtocol.SosPacket?,
     val relayedCount: Int,
     val batteryPercent: Int,
+    val alarmEnabled: Boolean,
     val statusBanner: String,
     val signals: List<SosSignalItem>
 )
@@ -76,9 +88,12 @@ object SosBeaconManager {
     private var relayFinishRunnable: Runnable? = null
     private val relayQueue = ArrayDeque<SosProtocol.SosPacket>()
     private var relayedCount = 0
+    @Volatile
+    private var alarmEnabled = true
     private var statusBanner: String = "SOS modu kapalı"
 
     private val seenCache = SosProtocol.SosSeenCache(SosProtocol.SOS_SEEN_CAPACITY)
+    private val alertedSignalIds = HashSet<Int>()
     private val receivedSignals = LinkedHashMap<Int, SosSignalItem>()
 
     @Synchronized
@@ -121,6 +136,76 @@ object SosBeaconManager {
         return 0
     }
 
+    fun setAlarmEnabled(enabled: Boolean) {
+        alarmEnabled = enabled
+        notifyUi()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun readBestLastKnownLocation(): SosProtocol.SosLocation? {
+        if (!initialized) return null
+        val hasFine = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return null
+
+        val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            ?: return null
+        val providers = listOf(
+            LocationManager.GPS_PROVIDER,
+            LocationManager.NETWORK_PROVIDER,
+            LocationManager.PASSIVE_PROVIDER
+        )
+        var best: Location? = null
+        for (provider in providers) {
+            try {
+                val loc = lm.getLastKnownLocation(provider) ?: continue
+                if (best == null || loc.time > best.time) {
+                    best = loc
+                }
+            } catch (_: Exception) {
+            }
+        }
+        val chosen = best ?: return null
+        val sosLoc = SosProtocol.SosLocation(chosen.latitude, chosen.longitude)
+        return sosLoc.takeIf { it.isValid() }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun triggerEmergencyAlert() {
+        if (!initialized || !alarmEnabled) return
+        try {
+            val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            val pattern = longArrayOf(0L, 180L, 120L, 180L, 120L, 260L)
+            vibrator?.vibrate(VibrationEffect.createWaveform(pattern, -1))
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "[SOS-ALERT] vibrate failed: ${e.message}")
+        }
+        try {
+            val tg = ToneGenerator(AudioManager.STREAM_ALARM, 90)
+            tg.startTone(ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 450)
+            mainHandler.postDelayed({
+                try {
+                    tg.release()
+                } catch (_: Exception) {
+                }
+            }, 600L)
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "[SOS-ALERT] tone failed: ${e.message}")
+        }
+    }
+
     fun snapshotState(): SosUiState {
         val battery = readBatteryPercent()
         return synchronized(lock) {
@@ -135,6 +220,7 @@ object SosBeaconManager {
                 ownPacket = ownActivePacket,
                 relayedCount = relayedCount,
                 batteryPercent = battery,
+                alarmEnabled = alarmEnabled,
                 statusBanner = statusBanner,
                 signals = sorted
             )
@@ -231,24 +317,35 @@ object SosBeaconManager {
 
     /**
      * Stops active GATT operations and starts a connectionless low-power high-TX SOS beacon.
-     * Also enables passive SOS radar so nearby beacons and mesh relays are captured simultaneously.
+     * When `includeGps` is true and a valid offline GPS fix is available, emits `SOS2` (6B GPS + 9B note);
+     * otherwise falls back cleanly to `SOS1` (15B note).
      */
     @SuppressLint("MissingPermission")
-    fun startSosBroadcast(statusFlags: Int, rawNote: String) {
+    fun startSosBroadcast(statusFlags: Int, rawNote: String, includeGps: Boolean = false) {
         // Halt active GATT chat/peripheral operations so the radio is dedicated to emergency SOS.
         BleSessionManager.stopPeripheral(silent = true)
         BleSessionManager.disconnect(silent = true)
 
         val battery = readBatteryPercent()
+        val gpsLoc = if (includeGps) readBestLastKnownLocation() else null
+        val maxNoteBytes = if (gpsLoc != null) {
+            SosProtocol.SOS2_MAX_NOTE_BYTES
+        } else {
+            SosProtocol.SOS_MAX_NOTE_BYTES
+        }
         val msgId = 1 + rng.nextInt(65534)
         val packet = SosProtocol.SosPacket(
             msgId = msgId,
             ttl = SosProtocol.SOS_DEFAULT_TTL,
             statusFlags = if (statusFlags == 0) SosProtocol.FLAG_TRAPPED else statusFlags,
             battery = battery,
-            note = SosProtocol.truncateUtf8String(rawNote, SosProtocol.SOS_MAX_NOTE_BYTES)
+            note = SosProtocol.truncateUtf8String(rawNote, maxNoteBytes),
+            location = gpsLoc
         )
         seenCache.registerOwn(msgId)
+
+        val protoTag = if (gpsLoc != null) "SOS2 GPS (${gpsLoc.formatCoords()})" else if (includeGps) "SOS1 (GPS yok)" else "SOS1"
+        val lowBatTag = if (battery in 1..15) " • Düşük pil modu" else ""
 
         synchronized(lock) {
             ownActivePacket = packet
@@ -257,17 +354,17 @@ object SosBeaconManager {
             if (activeRelayPacket == null) {
                 val started = startRawAdvertiseLocked(packet, isRelay = false)
                 if (started) {
-                    statusBanner = "🆘 SOS YAYINI AKTİF (ID=#$msgId, Pil=%$battery, TTL=${packet.ttl})"
+                    statusBanner = "🆘 $protoTag YAYINI AKTİF (ID=#$msgId, Pil=%$battery, TTL=${packet.ttl})$lowBatTag"
                 } else {
                     isBroadcastingOwn = false
                     ownActivePacket = null
                 }
             } else {
-                statusBanner = "🆘 SOS aktif — mevcut mesh aktarımı bitince yayına geçecek"
+                statusBanner = "🆘 $protoTag aktif — mevcut mesh aktarımı bitince yayına geçecek"
             }
         }
         BleSessionManager.appendDebugLog(
-            "[SOS] Yayın başlatıldı: id=#$msgId flags=0x${packet.statusFlags.toString(16)} bat=%$battery note='${packet.note}'"
+            "[SOS] Yayın başlatıldı: $protoTag id=#$msgId flags=0x${packet.statusFlags.toString(16)} bat=%$battery note='${packet.note}'"
         )
         notifyUi()
     }
@@ -320,6 +417,7 @@ object SosBeaconManager {
                 val now = System.currentTimeMillis()
                 val isOwn = seenCache.isOwn(pkt.msgId)
 
+                val shouldAlert: Boolean
                 synchronized(lock) {
                     receivedSignals[pkt.msgId] = SosSignalItem(
                         packet = pkt,
@@ -328,6 +426,13 @@ object SosBeaconManager {
                         lastSeenMs = now,
                         isOwn = isOwn
                     )
+                    shouldAlert = !isOwn &&
+                        SosProtocol.isEmergencyFlags(pkt.statusFlags) &&
+                        alertedSignalIds.add(pkt.msgId)
+                }
+
+                if (shouldAlert) {
+                    triggerEmergencyAlert()
                 }
 
                 if (seenCache.shouldRelay(pkt.msgId, pkt.ttl)) {
@@ -470,6 +575,7 @@ object SosBeaconManager {
     fun clearSignals() {
         synchronized(lock) {
             receivedSignals.clear()
+            alertedSignalIds.clear()
         }
         notifyUi()
     }

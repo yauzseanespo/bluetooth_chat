@@ -68,8 +68,16 @@ class CryptoAndFramingTest {
         }
         assertArrayEquals(original, reassembled)
 
-        // Frame exceeding MAX_FRAME_CHUNKS must be rejected cleanly
-        val bad = byteArrayOf(0, 0, 0, 0x01, 0x04, 0x42) // total = 1025 > 1024
+        // Frame exceeding MAX_FRAME_CHUNKS (20,000) must be rejected cleanly
+        val overMax = FrameAssembler.MAX_FRAME_CHUNKS + 1
+        val bad = byteArrayOf(
+            0,
+            0,
+            0,
+            (overMax and 0xFF).toByte(),
+            ((overMax ushr 8) and 0xFF).toByte(),
+            0x42
+        )
         assertNull(assembler.pushChunk(bad))
     }
 
@@ -105,6 +113,30 @@ class CryptoAndFramingTest {
         assertThrows(Exception::class.java) {
             CryptoAndFraming.decryptEncryptedPacket(key, payload, freshGuard)
         }
+
+        // Large 64 KiB media (compressed photo / voice note) roundtrip over 185B BLE MTU
+        val largeAudio = ByteArray(64 * 1024) { ((it * 13) and 0xFF).toByte() }
+        val largePkt = CryptoAndFraming.encodeEncryptedFilePacket(key, 2L, "voice_01.m4a", largeAudio)
+        val largeChunks = CryptoAndFraming.chunkMessage(largePkt, 185)
+        assertTrue(largeChunks.size > 300)
+        val largeAsm = FrameAssembler()
+        var largeFull: ByteArray? = null
+        for (c in largeChunks) {
+            largeFull = largeAsm.pushChunk(c)
+        }
+        assertNotNull(largeFull)
+        val largeDecoded = CryptoAndFraming.decryptEncryptedFilePacket(
+            key,
+            largeFull!!.copyOfRange(1, largeFull.size),
+            guard
+        )
+        assertEquals("voice_01.m4a", largeDecoded.filename)
+        assertArrayEquals(largeAudio, largeDecoded.data)
+        assertTrue(CryptoAndFraming.isSupportedAudioFilename("voice_01.m4a"))
+        assertTrue(CryptoAndFraming.isSupportedAudioFilename("clip.WEBM"))
+        assertFalse(CryptoAndFraming.isSupportedAudioFilename("notes.txt"))
+        assertEquals("64.0 KB", CryptoAndFraming.formatByteSize(64 * 1024))
+        assertEquals("512 B", CryptoAndFraming.formatByteSize(512))
 
         // Encrypted local history roundtrip + wrong-key rejection
         val storageKey = CryptoAndFraming.generateRandomKey32()

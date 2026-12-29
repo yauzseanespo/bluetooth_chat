@@ -18,8 +18,8 @@ use bluetooth_core::framing::{
     FrameAssembler, MAX_TRANSFER_FILE_BYTES,
 };
 use bluetooth_core::history::{
-    derive_history_storage_key, detect_image_mime, encode_base64, now_unix_ms, ChatHistoryEntry,
-    EncryptedHistoryStore,
+    derive_history_storage_key, detect_audio_mime, detect_image_mime, encode_base64, now_unix_ms,
+    ChatHistoryEntry, EncryptedHistoryStore,
 };
 use bluetooth_core::sos::SosSignalEvent;
 #[cfg(target_os = "windows")]
@@ -68,6 +68,7 @@ struct ReceivedFileEvent {
     size: usize,
     saved_path: String,
     image_data_url: Option<String>,
+    audio_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -84,6 +85,7 @@ struct HistoryItemView {
     attachment_name: Option<String>,
     attachment_path: Option<String>,
     image_data_url: Option<String>,
+    audio_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -906,9 +908,10 @@ async fn send_file(
     }
     if data.len() > MAX_TRANSFER_FILE_BYTES {
         return Err(format!(
-            "Dosya çok büyük: {} bayt (BLE limiti: {} bayt / 14 KB).",
+            "Dosya çok büyük: {} bayt (BLE limiti: {} bayt / {} KB).",
             data.len(),
-            MAX_TRANSFER_FILE_BYTES
+            MAX_TRANSFER_FILE_BYTES,
+            MAX_TRANSFER_FILE_BYTES / 1024
         ));
     }
 
@@ -927,7 +930,14 @@ async fn send_file(
     send_framed_payload(&payload, use_mock, &state).await?;
 
     let saved_copy = save_received_or_sent_copy(&state.downloads_dir, &clean_name, &data).ok();
-    let label = format!("📎 {} ({} B)", clean_name, data.len());
+    let icon = if detect_audio_mime(&clean_name).is_some() {
+        "🎙️"
+    } else if detect_image_mime(&clean_name).is_some() {
+        "📷"
+    } else {
+        "📎"
+    };
+    let label = format!("{icon} {} ({} B)", clean_name, data.len());
     let _ = state.history.append(ChatHistoryEntry::file_message(
         "sent",
         label,
@@ -958,16 +968,31 @@ fn maybe_build_image_data_url(filename: &str, bytes: &[u8]) -> Option<String> {
     }
 }
 
+fn maybe_build_audio_data_url(filename: &str, bytes: &[u8]) -> Option<String> {
+    let mime = detect_audio_mime(filename)?;
+    if bytes.len() <= MAX_TRANSFER_FILE_BYTES {
+        Some(format!("data:{mime};base64,{}", encode_base64(bytes)))
+    } else {
+        None
+    }
+}
+
 #[tauri::command]
 fn get_chat_history(state: tauri::State<'_, AppState>) -> Result<Vec<HistoryItemView>, String> {
     let entries = state.history.load()?;
     let views = entries
         .into_iter()
         .map(|e| {
-            let image_data_url = match (&e.attachment_name, &e.attachment_path) {
-                (Some(name), Some(path)) => fs::read(path)
-                    .ok()
-                    .and_then(|bytes| maybe_build_image_data_url(name, &bytes)),
+            let file_bytes = match (&e.attachment_name, &e.attachment_path) {
+                (Some(_), Some(path)) => fs::read(path).ok(),
+                _ => None,
+            };
+            let image_data_url = match (&e.attachment_name, &file_bytes) {
+                (Some(name), Some(bytes)) => maybe_build_image_data_url(name, bytes),
+                _ => None,
+            };
+            let audio_data_url = match (&e.attachment_name, &file_bytes) {
+                (Some(name), Some(bytes)) => maybe_build_audio_data_url(name, bytes),
                 _ => None,
             };
             HistoryItemView {
@@ -977,6 +1002,7 @@ fn get_chat_history(state: tauri::State<'_, AppState>) -> Result<Vec<HistoryItem
                 attachment_name: e.attachment_name,
                 attachment_path: e.attachment_path,
                 image_data_url,
+                audio_data_url,
             }
         })
         .collect();
@@ -1142,8 +1168,17 @@ async fn drain_incoming_ble(
                                         Ok(saved_path) => {
                                             let image_data_url =
                                                 maybe_build_image_data_url(&fname, &file_bytes);
+                                            let audio_data_url =
+                                                maybe_build_audio_data_url(&fname, &file_bytes);
+                                            let icon = if audio_data_url.is_some() {
+                                                "🎙️"
+                                            } else if image_data_url.is_some() {
+                                                "📷"
+                                            } else {
+                                                "📎"
+                                            };
                                             let summary =
-                                                format!("📎 {} ({} B)", fname, file_bytes.len());
+                                                format!("{icon} {} ({} B)", fname, file_bytes.len());
                                             let _ = state.history.append(
                                                 ChatHistoryEntry::file_message(
                                                     "recv",
@@ -1157,6 +1192,7 @@ async fn drain_incoming_ble(
                                                 size: file_bytes.len(),
                                                 saved_path,
                                                 image_data_url,
+                                                audio_data_url,
                                             });
                                         }
                                         Err(e) => outcome
@@ -1627,6 +1663,9 @@ mod tests {
                 assert_eq!(data, png_bytes);
                 let preview = maybe_build_image_data_url(&fname, &data).unwrap();
                 assert!(preview.starts_with("data:image/png;base64,"));
+                assert!(maybe_build_audio_data_url(&fname, &data).is_none());
+                let voice_url = maybe_build_audio_data_url("ses_notu.m4a", b"fake-aac").unwrap();
+                assert!(voice_url.starts_with("data:audio/mp4;base64,"));
             }
             other => panic!("Expected EncryptedFile, got {other:?}"),
         }

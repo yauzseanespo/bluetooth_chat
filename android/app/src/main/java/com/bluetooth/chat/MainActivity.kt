@@ -9,13 +9,18 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaPlayer
+import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -36,11 +41,14 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import java.io.File
+import java.util.Locale
 
 class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconManager.Listener {
 
     companion object {
         private const val SCAN_DURATION_MS = 10_000L
+        private const val MAX_VOICE_RECORD_SEC = 30
         private const val COLOR_BG_ROOT = "#0F172A"
         private const val COLOR_BG_SURFACE = "#1E293B"
         private const val COLOR_BG_ELEVATED = "#334155"
@@ -63,7 +71,8 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
         SCAN,
         ADVERTISE,
         SOS_BROADCAST,
-        SOS_RADAR
+        SOS_RADAR,
+        VOICE_RECORD
     }
 
     private data class DiscoveredEntry(
@@ -100,6 +109,17 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
     private var latestSosState: SosUiState? = null
     private var savedSosFlags: Int = SosProtocol.FLAG_TRAPPED
     private var savedSosNote: String = ""
+    private var savedSosIncludeGps: Boolean = false
+
+    // Voice note recorder & inline playback state
+    private var voiceRecorder: MediaRecorder? = null
+    private var voiceOutputFile: File? = null
+    private var voiceStartedAtMs: Long = 0L
+    private var isRecordingVoice: Boolean = false
+    private var voiceTickRunnable: Runnable? = null
+    private var activeMediaPlayer: MediaPlayer? = null
+    private var activeAudioPath: String? = null
+    private var activeAudioButton: Button? = null
 
     // Main screen views
     private lateinit var statusDotView: View
@@ -118,6 +138,7 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
     private lateinit var transferProgressBar: ProgressBar
     private lateinit var msgInput: EditText
     private lateinit var fileBtn: Button
+    private lateinit var voiceBtn: Button
     private lateinit var sendBtn: Button
 
     // Modals & live-synced modal views
@@ -174,8 +195,15 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
         } else {
             null
         }
+        val optionalLocationInSos = action == PendingPermAction.SOS_BROADCAST &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         val requiredGranted = grants
-            .filterKeys { it != notifPerm }
+            .filterKeys { key ->
+                key != notifPerm &&
+                    !(optionalLocationInSos &&
+                        (key == Manifest.permission.ACCESS_FINE_LOCATION ||
+                            key == Manifest.permission.ACCESS_COARSE_LOCATION))
+            }
             .values
             .all { it }
         if (requiredGranted) {
@@ -183,10 +211,16 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
                 PendingPermAction.ADVERTISE -> togglePeripheralAdvertising()
                 PendingPermAction.SOS_BROADCAST -> startSosBroadcastAndRadar()
                 PendingPermAction.SOS_RADAR -> toggleSosRadar()
+                PendingPermAction.VOICE_RECORD -> toggleVoiceRecording()
                 PendingPermAction.SCAN, null -> startBleScan()
             }
         } else {
-            BleSessionManager.appendSystemMessage("Sistem: Bluetooth izinleri verilmedi.")
+            val msg = if (action == PendingPermAction.VOICE_RECORD) {
+                "Sistem: Sesli not için mikrofon izni verilmedi."
+            } else {
+                "Sistem: Bluetooth izinleri verilmedi."
+            }
+            BleSessionManager.appendSystemMessage(msg)
         }
     }
 
@@ -204,6 +238,8 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
     }
 
     override fun onDestroy() {
+        cancelVoiceRecording()
+        stopAudioPlayback()
         stopSosUiTicker()
         dismissModalsSafely()
         stopActiveScan()
@@ -466,13 +502,24 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
         fileBtn = Button(this).apply {
             text = "📎"
             textSize = 16f
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(42)).apply {
-                marginEnd = dp(6)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                marginEnd = dp(5)
             }
             styleActionButton(this, COLOR_BG_ELEVATED, Color.WHITE, 8)
             setPadding(0, 0, 0, 0)
             setButtonEnabledState(this, false)
             setOnClickListener { filePickerLauncher.launch(arrayOf("*/*")) }
+        }
+        voiceBtn = Button(this).apply {
+            text = "🎙️"
+            textSize = 15f
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                marginEnd = dp(6)
+            }
+            styleActionButton(this, COLOR_BG_ELEVATED, Color.WHITE, 8)
+            setPadding(0, 0, 0, 0)
+            setButtonEnabledState(this, false)
+            setOnClickListener { ensureVoicePermissionAndToggle() }
         }
         msgInput = EditText(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -501,6 +548,7 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
             }
         }
         inputRow.addView(fileBtn)
+        inputRow.addView(voiceBtn)
         inputRow.addView(msgInput)
         inputRow.addView(sendBtn)
 
@@ -1094,6 +1142,7 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
         // 3. Input bar controls
         setButtonEnabledState(sendBtn, state.sendEnabled)
         setButtonEnabledState(fileBtn, state.fileEnabled)
+        setButtonEnabledState(voiceBtn, state.fileEnabled || isRecordingVoice)
 
         // 4. Live-sync open modals
         syncConnectionSheetControls()
@@ -1197,6 +1246,25 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
                 }
                 bubbleBox.addView(imgView)
             }
+        }
+
+        val audioPath = item.audioPath
+        if (audioPath != null && File(audioPath).exists()) {
+            val playBtn = Button(this).apply {
+                text = "▶ Dinle"
+                textSize = 12f
+                styleActionButton(this, COLOR_BG_ELEVATED, Color.WHITE, 8)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(6)
+                }
+                setOnClickListener {
+                    toggleAudioPlayback(audioPath, this)
+                }
+            }
+            bubbleBox.addView(playBtn)
         }
 
         if (item.type != BubbleType.SYS && item.timeStr.isNotBlank()) {
@@ -1465,6 +1533,188 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
         }
     }
 
+    // --- Encrypted Voice Note Recording & Inline Playback ---
+
+    private fun ensureVoicePermissionAndToggle() {
+        if (isRecordingVoice) {
+            stopVoiceRecordingAndSend()
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            toggleVoiceRecording()
+        } else {
+            pendingPermAction = PendingPermAction.VOICE_RECORD
+            permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+        }
+    }
+
+    private fun toggleVoiceRecording() {
+        if (isRecordingVoice) {
+            stopVoiceRecordingAndSend()
+            return
+        }
+        stopAudioPlayback()
+        val voiceDir = File(cacheDir, "voice_rec").apply { mkdirs() }
+        val outFile = File(voiceDir, "voice_${System.currentTimeMillis()}.m4a")
+        val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            MediaRecorder(this)
+        } else {
+            @Suppress("DEPRECATION")
+            MediaRecorder()
+        }
+        try {
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            recorder.setAudioSamplingRate(16_000)
+            recorder.setAudioEncodingBitRate(24_000)
+            recorder.setMaxDuration(MAX_VOICE_RECORD_SEC * 1_000)
+            recorder.setOutputFile(outFile.absolutePath)
+            recorder.setOnInfoListener { _, what, _ ->
+                if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED && isRecordingVoice) {
+                    mainHandler.post { stopVoiceRecordingAndSend() }
+                }
+            }
+            recorder.prepare()
+            recorder.start()
+
+            voiceRecorder = recorder
+            voiceOutputFile = outFile
+            voiceStartedAtMs = System.currentTimeMillis()
+            isRecordingVoice = true
+
+            voiceBtn.text = "⏹️"
+            styleActionButton(voiceBtn, COLOR_BTN_SOS, Color.WHITE, 8)
+            setButtonEnabledState(voiceBtn, true)
+            msgInput.hint = "🎙️ Kaydediliyor (0:00 / 0:30) — durdurmak için ⏹️"
+
+            val ticker = object : Runnable {
+                override fun run() {
+                    if (!isRecordingVoice) return
+                    val sec = ((System.currentTimeMillis() - voiceStartedAtMs) / 1000L).toInt()
+                    val formatted = String.format(Locale.US, "%d:%02d", sec / 60, sec % 60)
+                    msgInput.hint = "🎙️ Kaydediliyor ($formatted / 0:30) — durdurmak için ⏹️"
+                    if (sec >= MAX_VOICE_RECORD_SEC) {
+                        stopVoiceRecordingAndSend()
+                    } else {
+                        mainHandler.postDelayed(this, 300L)
+                    }
+                }
+            }
+            voiceTickRunnable = ticker
+            mainHandler.postDelayed(ticker, 300L)
+        } catch (e: Exception) {
+            try {
+                recorder.release()
+            } catch (_: Exception) {
+            }
+            outFile.delete()
+            resetVoiceRecorderUi()
+            BleSessionManager.appendSystemMessage("Mikrofon kaydı başlatılamadı: ${e.message}")
+        }
+    }
+
+    private fun resetVoiceRecorderUi() {
+        voiceTickRunnable?.let { mainHandler.removeCallbacks(it) }
+        voiceTickRunnable = null
+        isRecordingVoice = false
+        voiceRecorder = null
+        voiceOutputFile = null
+        if (::voiceBtn.isInitialized) {
+            voiceBtn.text = "🎙️"
+            styleActionButton(voiceBtn, COLOR_BG_ELEVATED, Color.WHITE, 8)
+            setButtonEnabledState(voiceBtn, latestUiState?.fileEnabled == true)
+        }
+        if (::msgInput.isInitialized) {
+            msgInput.hint = "Mesaj yazın..."
+        }
+    }
+
+    private fun stopVoiceRecordingAndSend() {
+        val recorder = voiceRecorder
+        val file = voiceOutputFile
+        val durationSec = (((System.currentTimeMillis() - voiceStartedAtMs) / 1000L).toInt())
+            .coerceAtLeast(1)
+        resetVoiceRecorderUi()
+        if (recorder != null) {
+            try {
+                recorder.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                recorder.release()
+            } catch (_: Exception) {
+            }
+        }
+        if (file != null && file.exists() && file.length() > 0L) {
+            BleSessionManager.sendVoiceNote(file, durationSec)
+            file.delete()
+        }
+    }
+
+    private fun cancelVoiceRecording() {
+        val recorder = voiceRecorder
+        val file = voiceOutputFile
+        resetVoiceRecorderUi()
+        if (recorder != null) {
+            try {
+                recorder.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                recorder.release()
+            } catch (_: Exception) {
+            }
+        }
+        file?.delete()
+    }
+
+    private fun stopAudioPlayback() {
+        try {
+            activeMediaPlayer?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            activeMediaPlayer?.release()
+        } catch (_: Exception) {
+        }
+        activeMediaPlayer = null
+        activeAudioPath = null
+        activeAudioButton?.text = "▶ Dinle"
+        activeAudioButton = null
+    }
+
+    private fun toggleAudioPlayback(path: String, button: Button) {
+        if (activeMediaPlayer != null && activeAudioPath == path) {
+            stopAudioPlayback()
+            return
+        }
+        stopAudioPlayback()
+        try {
+            val mp = MediaPlayer().apply {
+                setDataSource(path)
+                setOnCompletionListener {
+                    mainHandler.post { stopAudioPlayback() }
+                }
+                setOnErrorListener { _, _, _ ->
+                    mainHandler.post { stopAudioPlayback() }
+                    true
+                }
+                prepare()
+                start()
+            }
+            activeMediaPlayer = mp
+            activeAudioPath = path
+            activeAudioButton = button
+            button.text = "⏸ Durdur"
+        } catch (e: Exception) {
+            stopAudioPlayback()
+            BleSessionManager.appendSystemMessage("Sesli not oynatılamadı: ${e.message}")
+        }
+    }
+
     // --- SOS Beacon & Cellular Mesh Relay UI ---
 
     override fun onSosStateChanged(state: SosUiState) {
@@ -1491,7 +1741,16 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
     }
 
     private fun ensurePermissionsForSos(action: PendingPermAction) {
-        val missing = requiredSosPermissions().filter {
+        val required = requiredSosPermissions().toMutableList()
+        if (action == PendingPermAction.SOS_BROADCAST && savedSosIncludeGps) {
+            if (Manifest.permission.ACCESS_FINE_LOCATION !in required) {
+                required.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+            if (Manifest.permission.ACCESS_COARSE_LOCATION !in required) {
+                required.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            }
+        }
+        val missing = required.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         val request = withOptionalNotificationPermission(missing)
@@ -1509,7 +1768,7 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
 
     private fun startSosBroadcastAndRadar() {
         stopActiveScan()
-        SosBeaconManager.startSosBroadcast(savedSosFlags, savedSosNote)
+        SosBeaconManager.startSosBroadcast(savedSosFlags, savedSosNote, includeGps = savedSosIncludeGps)
         SosBeaconManager.startRadar()
     }
 
@@ -1636,13 +1895,48 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
             addView(cbSafe)
         }
 
+        fun currentSosMaxNoteBytes(): Int =
+            if (savedSosIncludeGps) SosProtocol.SOS2_MAX_NOTE_BYTES else SosProtocol.SOS_MAX_NOTE_BYTES
+
         val byteCounter = TextView(this).apply {
-            val initBytes = SosProtocol.truncateUtf8Bytes(savedSosNote).size
-            text = "Kısa Not / İsim ($initBytes/${SosProtocol.SOS_MAX_NOTE_BYTES} B)"
             textSize = 11f
             setTextColor(Color.parseColor(COLOR_TEXT_MUTED))
-            setPadding(0, dp(6), 0, dp(4))
+            setPadding(0, dp(4), 0, dp(4))
         }
+        fun refreshNoteByteCounter() {
+            val maxBytes = currentSosMaxNoteBytes()
+            val rawLen = savedSosNote.trim().toByteArray(Charsets.UTF_8).size
+            val clamped = SosProtocol.truncateUtf8Bytes(savedSosNote, maxBytes).size
+            byteCounter.text = if (rawLen > maxBytes) {
+                "Kısa Not / İsim ($clamped/$maxBytes B — $maxBytes B sınırında kesilecek)"
+            } else {
+                "Kısa Not / İsim ($clamped/$maxBytes B)"
+            }
+        }
+        refreshNoteByteCounter()
+
+        val cbGps = CheckBox(this).apply {
+            text = "📍 GPS Konumu Ekle (SOS2 • ~2m hassasiyet, 9 B not)"
+            isChecked = savedSosIncludeGps
+            textSize = 12f
+            setTextColor(Color.parseColor("#BFDBFE"))
+            buttonTintList = ColorStateList.valueOf(Color.parseColor(COLOR_BTN_PRIMARY))
+            setOnCheckedChangeListener { _, isChecked ->
+                savedSosIncludeGps = isChecked
+                refreshNoteByteCounter()
+            }
+        }
+        val cbAlarm = CheckBox(this).apply {
+            text = "🔔 Yeni SOS Sinyalinde Sesli & Titreşimli Alarm"
+            isChecked = latestSosState?.alarmEnabled ?: true
+            textSize = 12f
+            setTextColor(Color.parseColor("#FDE68A"))
+            buttonTintList = ColorStateList.valueOf(Color.parseColor(COLOR_BTN_DISCONNECT))
+            setOnCheckedChangeListener { _, isChecked ->
+                SosBeaconManager.setAlarmEnabled(isChecked)
+            }
+        }
+
         val noteInput = EditText(this).apply {
             setText(savedSosNote)
             hint = "Örn: Ali K. Blok B"
@@ -1662,13 +1956,7 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
                 override fun afterTextChanged(s: Editable?) {
                     savedSosNote = s?.toString() ?: ""
-                    val rawLen = savedSosNote.trim().toByteArray(Charsets.UTF_8).size
-                    val clamped = SosProtocol.truncateUtf8Bytes(savedSosNote).size
-                    byteCounter.text = if (rawLen > SosProtocol.SOS_MAX_NOTE_BYTES) {
-                        "Kısa Not / İsim ($clamped/${SosProtocol.SOS_MAX_NOTE_BYTES} B — 15 B sınırında kesilecek)"
-                    } else {
-                        "Kısa Not / İsim ($clamped/${SosProtocol.SOS_MAX_NOTE_BYTES} B)"
-                    }
+                    refreshNoteByteCounter()
                 }
             })
         }
@@ -1743,6 +2031,8 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
         container.addView(meta)
         container.addView(flagRow1)
         container.addView(flagRow2)
+        container.addView(cbGps)
+        container.addView(cbAlarm)
         container.addView(byteCounter)
         container.addView(noteInput)
         container.addView(broadcastBtn)
@@ -1848,6 +2138,63 @@ class MainActivity : AppCompatActivity(), BleSessionManager.Listener, SosBeaconM
             }
             card.addView(header)
             card.addView(noteLine)
+            val loc = pkt.location
+            if (loc != null) {
+                val coordText = loc.formatCoords()
+                val gpsRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(4), 0, dp(4))
+                }
+                val gpsLabel = TextView(this).apply {
+                    text = "📍 $coordText"
+                    textSize = 12f
+                    setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#93C5FD"))
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val copyBtn = Button(this).apply {
+                    text = "📋 Kopyala"
+                    textSize = 11f
+                    styleActionButton(this, COLOR_BG_ELEVATED, Color.WHITE, 6)
+                    minHeight = dp(30)
+                    minimumHeight = dp(30)
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        marginEnd = dp(6)
+                    }
+                    setOnClickListener {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("SOS GPS", coordText))
+                        Toast.makeText(this@MainActivity, "Koordinat kopyalandı: $coordText", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                val mapBtn = Button(this).apply {
+                    text = "🗺️ Harita"
+                    textSize = 11f
+                    styleActionButton(this, COLOR_BTN_PRIMARY, Color.WHITE, 6)
+                    minHeight = dp(30)
+                    minimumHeight = dp(30)
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                    setOnClickListener {
+                        val geoUri = Uri.parse(
+                            String.format(Locale.US, "geo:%.5f,%.5f?q=%.5f,%.5f(SOS)", loc.lat, loc.lon, loc.lat, loc.lon)
+                        )
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, geoUri))
+                        } catch (_: Exception) {
+                            Toast.makeText(this@MainActivity, "Harita uygulaması bulunamadı", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+                gpsRow.addView(gpsLabel)
+                gpsRow.addView(copyBtn)
+                gpsRow.addView(mapBtn)
+                card.addView(gpsRow)
+            }
             card.addView(details)
             listLayout.addView(card)
         }

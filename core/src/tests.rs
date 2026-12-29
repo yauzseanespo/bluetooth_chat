@@ -401,7 +401,38 @@ fn encrypted_0x03_file_transfer_cross_type_aad_and_sanitization() {
         assert!(decrypt_message_with_aad(&key, &seq_aad, nonce, ciphertext).is_err());
     }
 
-    // Reject oversized files exceeding MAX_TRANSFER_FILE_BYTES
+    // Large media (64 KiB compressed photo / voice note) must roundtrip cleanly over BLE framing
+    let large_media: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 251) as u8).collect();
+    let large_inner = encode_file_inner_payload("voice_01.m4a", &large_media).unwrap();
+    let seq2 = 8u64;
+    let aad2 = file_packet_aad(seq2);
+    let (nonce2, ct2) = encrypt_message_with_aad(&key, &aad2, &large_inner).unwrap();
+    let large_pkt = encode_encrypted_file_packet(seq2, &nonce2, &ct2);
+    let large_chunks = chunk_message(&large_pkt, 185).unwrap();
+    assert!(large_chunks.len() > 300);
+    let mut large_assembled = None;
+    for chunk in &large_chunks {
+        if let Some(full_msg) = asm.push_chunk(chunk).unwrap() {
+            large_assembled = Some(full_msg);
+        }
+    }
+    match decode_protocol_packet(&large_assembled.expect("64 KiB media reassembled")).unwrap() {
+        DecodedPacket::EncryptedFile {
+            seq: rx_seq,
+            aad: rx_aad,
+            nonce: rx_nonce,
+            ciphertext: rx_ct,
+        } => {
+            let pt = decrypt_message_with_aad(&key, &rx_aad, rx_nonce, rx_ct).unwrap();
+            assert!(guard.accept(rx_seq));
+            let (fname, bytes) = decode_file_inner_payload(&pt).unwrap();
+            assert_eq!(fname, "voice_01.m4a");
+            assert_eq!(bytes, large_media);
+        }
+        other => panic!("Expected EncryptedFile for large media, got {other:?}"),
+    }
+
+    // Reject oversized files exceeding MAX_TRANSFER_FILE_BYTES (256 KiB)
     let oversized = vec![0u8; MAX_TRANSFER_FILE_BYTES + 1];
     assert!(encode_file_inner_payload("big.bin", &oversized).is_err());
 }
@@ -410,13 +441,16 @@ fn encrypted_0x03_file_transfer_cross_type_aad_and_sanitization() {
 fn encrypted_local_history_store_roundtrip_and_tamper_detection() {
     use crate::encryption::IdentityKeyPair;
     use crate::history::{
-        derive_history_storage_key, detect_image_mime, encode_base64, ChatHistoryEntry,
-        EncryptedHistoryStore,
+        derive_history_storage_key, detect_audio_mime, detect_image_mime, encode_base64,
+        ChatHistoryEntry, EncryptedHistoryStore,
     };
 
     assert_eq!(encode_base64(b"Hello!"), "SGVsbG8h");
     assert_eq!(detect_image_mime("Photo.PNG"), Some("image/png"));
     assert_eq!(detect_image_mime("notes.txt"), None);
+    assert_eq!(detect_audio_mime("voice_01.m4a"), Some("audio/mp4"));
+    assert_eq!(detect_audio_mime("clip.WEBM"), Some("audio/webm"));
+    assert_eq!(detect_audio_mime("notes.txt"), None);
 
     let id = IdentityKeyPair::generate();
     let storage_key = derive_history_storage_key(&id);
